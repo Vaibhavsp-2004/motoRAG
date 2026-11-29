@@ -3,21 +3,39 @@
 @tailwind utilities;
 
 :root {
-  --color-primary-bg: #0c0d10;
-  --color-secondary-bg: #14161c;
-  --color-card-bg: #1b1e26;
-  --color-accent: #ff5a1f;
-  --color-secondary-accent: #8e95a5;
-  --color-text-primary: #f2f3f5;
-  --color-text-secondary: #9aa1b0;
+  --color-primary-bg: #0A0B0E;
+  --color-secondary-bg: #12141B;
+  --color-card-bg: #161922;
+  --color-accent: #D4AF37;
+  --color-accent-light: #E8C864;
+  --color-accent-champagne: #F3E5AB;
+  --color-secondary-accent: #9CA3AF;
+  --color-text-primary: #F3F4F6;
+  --color-text-secondary: #9CA3AF;
 }
 
 html, body, #root {
   min-height: 100%;
   background-color: var(--color-primary-bg);
   color: var(--color-text-primary);
-  font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+  font-family: 'Plus Jakarta Sans', 'DM Sans', system-ui, -apple-system, sans-serif;
   letter-spacing: -0.01em;
+}
+
+.gold-gradient-text {
+  background: linear-gradient(125deg, #FFF5CC 0%, #E8C864 42%, #D4AF37 75%, #B89228 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.gold-cta {
+  background: linear-gradient(135deg, #D4AF37 0%, #E8C864 55%, #C9A227 100%);
+  color: #090A0D;
+}
+
+.gold-cta:hover {
+  background: linear-gradient(135deg, #E2BE46 0%, #F3E5AB 55%, #D4AF37 100%);
 }
 
 /* Subtle scrollbar */
@@ -26,12 +44,12 @@ html, body, #root {
   height: 6px;
 }
 ::-webkit-scrollbar-track {
-  background: #101217;
+  background: #0F1117;
 }
 ::-webkit-scrollbar-thumb {
-  background-color: #2b303d;
+  background-color: #2A2E3B;
   border-radius: 9999px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background-color: #ff5a1f;
+  background-color: #D4AF37;
 }

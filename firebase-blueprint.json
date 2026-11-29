@@ -1,0 +1,254 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated rider profile isolated to owner or admin.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 200
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "displayName", "createdAt", "updatedAt"]
+    },
+    "GarageEntry": {
+      "title": "GarageEntry",
+      "description": "User-saved motorcycle contender with status tag and private notes.",
+      "type": "object",
+      "properties": {
+        "motorcycleId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "brand": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "model": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "bodyType": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "exShowroomPriceInr": {
+          "type": "number"
+        },
+        "statusTag": {
+          "type": "string",
+          "enum": ["Shortlisted", "Test Ride Booked", "Finalist"]
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["motorcycleId", "ownerId", "brand", "model", "statusTag", "createdAt", "updatedAt"]
+    },
+    "LaunchDiscovery": {
+      "title": "LaunchDiscovery",
+      "description": "Motorcycle launch or spec revision discovered by Launch & Price Watchdog agents.",
+      "type": "object",
+      "properties": {
+        "discoveryId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "brand": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "model": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "variant": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "bodyType": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "exShowroomPriceInr": {
+          "type": "number"
+        },
+        "engineCc": {
+          "type": "number"
+        },
+        "powerBhp": {
+          "type": "number"
+        },
+        "oemUrl": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 500
+        },
+        "diffSummary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1200
+        },
+        "verificationStatus": {
+          "type": "string",
+          "enum": ["pending", "applied", "rejected"]
+        },
+        "agentSource": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["discoveryId", "brand", "model", "bodyType", "exShowroomPriceInr", "engineCc", "powerBhp", "oemUrl", "diffSummary", "verificationStatus", "agentSource", "createdAt", "updatedAt"]
+    },
+    "AgentRun": {
+      "title": "AgentRun",
+      "description": "Audit record of automated or admin-triggered agent execution.",
+      "type": "object",
+      "properties": {
+        "runId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "agentType": {
+          "type": "string",
+          "enum": ["launch_discovery", "price_watchdog", "review_consensus", "benchmark_guard"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["completed", "failed"]
+        },
+        "triggeredByEmail": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 200
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "discoveredCount": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["runId", "agentType", "status", "triggeredByEmail", "summary", "discoveredCount", "createdAt"]
+    },
+    "BenchmarkRun": {
+      "title": "BenchmarkRun",
+      "description": "RAG accuracy and latency benchmark evaluation snapshot.",
+      "type": "object",
+      "properties": {
+        "runId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "top1Accuracy": {
+          "type": "number"
+        },
+        "precisionAt5": {
+          "type": "number"
+        },
+        "avgLatencyMs": {
+          "type": "number"
+        },
+        "cacheHitRate": {
+          "type": "number"
+        },
+        "totalQueries": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["runId", "top1Accuracy", "precisionAt5", "avgLatencyMs", "cacheHitRate", "totalQueries", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Owner-isolated user profile document."
+    },
+    "/users/{userId}/garage/{motorcycleId}": {
+      "schema": { "$ref": "#/entities/GarageEntry" },
+      "description": "Owner-isolated saved motorcycle garage items."
+    },
+    "/launchDiscoveries/{discoveryId}": {
+      "schema": { "$ref": "#/entities/LaunchDiscovery" },
+      "description": "Agent-discovered motorcycle launches and spec diffs."
+    },
+    "/agentRuns/{runId}": {
+      "schema": { "$ref": "#/entities/AgentRun" },
+      "description": "Admin-only agent execution history."
+    },
+    "/benchmarkRuns/{runId}": {
+      "schema": { "$ref": "#/entities/BenchmarkRun" },
+      "description": "Automated RAG accuracy and latency benchmark snapshots."
+    }
+  }
+}

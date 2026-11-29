@@ -13,9 +13,12 @@
   "dependencies": {
     "@google/genai": "latest",
     "@hookform/resolvers": "^3.9.1",
+    "@pinecone-database/pinecone": "^9.2.0",
     "axios": "^1.7.9",
     "cors": "^2.8.5",
     "express": "^4.21.2",
+    "firebase": "^13.4.0",
+    "firebase-admin": "^14.5.1",
     "framer-motion": "^11.18.2",
     "lucide-react": "^0.475.0",
     "react": "^18.3.1",

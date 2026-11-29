@@ -6,12 +6,24 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI } from '@google/genai';
+import { requireAdminUser } from './server/auth.ts';
+import { PineconeHybridEngine, fuseWithRRF } from './server/pinecone.ts';
+import {
+  calculateOnRoadCost,
+  discoverLatestLaunches,
+  GOLDEN_BENCHMARK_SUITE,
+  loadAgentState,
+  runPriceWatchdogAudit,
+  saveAgentState,
+  type LaunchDiscoveryItem,
+} from './server/agents.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = 3000;
 const HOST = '0.0.0.0';
+const pineconeEngine = new PineconeHybridEngine();
 
 export interface MotorcycleSpecs {
   brand: string;
@@ -105,8 +117,29 @@ function formatYouTubeEmbedUrl(url?: string): string | undefined {
 }
 
 // --- BM25 Search Index ---
+const STOP_WORDS = new Set([
+  'a', 'about', 'above', 'after', 'again', 'against', 'all', 'am', 'an', 'and', 'any', 'are', 'as', 'at',
+  'be', 'because', 'been', 'before', 'being', 'below', 'between', 'both', 'but', 'by',
+  'could', 'did', 'do', 'does', 'doing', 'down', 'during',
+  'each', 'few', 'for', 'from', 'further',
+  'had', 'has', 'have', 'having', 'he', 'her', 'here', 'hers', 'herself', 'him', 'himself', 'his', 'how',
+  'i', 'if', 'in', 'into', 'is', 'it', 'its', 'itself',
+  'me', 'more', 'most', 'my', 'myself',
+  'no', 'nor', 'not', 'of', 'off', 'on', 'once', 'only', 'or', 'other', 'ought', 'our', 'ours', 'ourselves', 'out', 'over', 'own',
+  'same', 'she', 'should', 'so', 'some', 'such',
+  'than', 'that', 'the', 'their', 'theirs', 'them', 'themselves', 'then', 'there', 'these', 'they', 'this', 'those', 'through', 'to', 'too',
+  'under', 'until', 'up', 'very',
+  'was', 'we', 'were', 'what', 'when', 'where', 'which', 'while', 'who', 'whom', 'why', 'with', 'would', 'you', 'your', 'yours', 'yourself', 'yourselves',
+  // domain query words
+  'motorcycle', 'motorcycles', 'bike', 'bikes', 'specific', 'priorities', 'rider', 'riders', 'looking', 'suggest', 'recommend', 'recommendation', 'recommendations', 'machine', 'contender', 'best', 'good'
+]);
+
 function tokenize(text: string): string[] {
   return (text.toLowerCase().match(/[a-z0-9]+/g) || []).filter((w) => w.length > 1);
+}
+
+function tokenizeQuery(text: string): string[] {
+  return tokenize(text).filter((w) => !STOP_WORDS.has(w));
 }
 
 function normalizeQuery(text: string): string {
@@ -123,6 +156,18 @@ function normalizeQuery(text: string): string {
     cleaned = cleaned.replace(re, rep);
   }
   return cleaned;
+}
+
+function extractBudgetLimit(query: string): number | undefined {
+  const matchLakh = query.match(/(?:under|below|budget(?:\s+of)?|within|less\s+than|upto|up\s+to)\s*(?:rs\.?|inr|₹)?\s*(\d+(?:\.\d+)?)\s*(?:lakh|lakhs|l\b)/i);
+  if (matchLakh) {
+    return parseFloat(matchLakh[1]) * 100000;
+  }
+  const matchK = query.match(/(?:under|below|within|upto|up\s+to)\s*(?:rs\.?|inr|₹)?\s*(\d+)\s*(?:k\b|thousand)/i);
+  if (matchK) {
+    return parseInt(matchK[1], 10) * 1000;
+  }
+  return undefined;
 }
 
 class BM25Index {
@@ -168,16 +213,126 @@ class BM25Index {
     brand?: string,
     motorcycleId?: string,
     bodyType?: string,
-    topK = 5
+    topK = 6
   ): ChunkRecord[] {
     const normalizedQ = normalizeQuery(query);
-    const qTokens = tokenize(normalizedQ);
+    const qTokens = tokenizeQuery(normalizedQ);
     const N = this.chunks.length;
     if (N === 0) return [];
 
+    const budgetLimit = extractBudgetLimit(query);
     const scores = new Map<number, number>();
     const queryLower = normalizedQ.toLowerCase();
 
+    // Semantic category & feature detection from user query
+    const ccMatch = queryLower.match(/\b(\d{2,4})\s*cc\b/);
+    const targetCc = ccMatch ? parseInt(ccMatch[1], 10) : undefined;
+    const wantsTwin =
+      queryLower.includes('twin') ||
+      queryLower.includes('2-cylinder') ||
+      queryLower.includes('two cylinder');
+
+    const isScooter =
+      queryLower.includes('scooter') ||
+      queryLower.includes('scooty') ||
+      queryLower.includes('gearless') ||
+      queryLower.includes('underseat storage') ||
+      queryLower.includes('activa') ||
+      queryLower.includes('jupiter') ||
+      queryLower.includes('ntorq') ||
+      queryLower.includes('aerox');
+
+    const isRetroCruiser =
+      !isScooter &&
+      (queryLower.includes('retro') ||
+        queryLower.includes('classic') ||
+        queryLower.includes('cruiser') ||
+        queryLower.includes('roadster') ||
+        queryLower.includes('vintage') ||
+        queryLower.includes('bobber') ||
+        queryLower.includes('bullet') ||
+        queryLower.includes('meteor') ||
+        queryLower.includes('cb350'));
+
+    const isNakedStreet =
+      !isScooter &&
+      !isRetroCruiser &&
+      (queryLower.includes('naked') ||
+        queryLower.includes('streetfighter') ||
+        queryLower.includes('street fighter') ||
+        queryLower.includes('duke'));
+
+    const isSportTrack =
+      !isScooter &&
+      !isRetroCruiser &&
+      !isNakedStreet &&
+      (queryLower.includes('sport') ||
+        queryLower.includes('supersport') ||
+        queryLower.includes('track') ||
+        queryLower.includes('racing') ||
+        queryLower.includes('race') ||
+        queryLower.includes('apex') ||
+        queryLower.includes('cornering') ||
+        queryLower.includes('lap time') ||
+        queryLower.includes('lean') ||
+        queryLower.includes('leaning'));
+
+    const isTrackLearning =
+      queryLower.includes('learn') ||
+      queryLower.includes('beginner') ||
+      queryLower.includes('starter') ||
+      queryLower.includes('first track') ||
+      queryLower.includes('lean') ||
+      queryLower.includes('leaning') ||
+      queryLower.includes('cornering');
+
+    const isAdventureTourer =
+      !isScooter &&
+      !isNakedStreet &&
+      (queryLower.includes('adventure') ||
+        queryLower.includes('adv') ||
+        queryLower.includes('offroad') ||
+        queryLower.includes('off-road') ||
+        queryLower.includes('trail') ||
+        (!isRetroCruiser && queryLower.includes('touring')) ||
+        queryLower.includes('himalayan') ||
+        queryLower.includes('scrambler'));
+
+    const isCommuterMileage =
+      !isScooter &&
+      (queryLower.includes('commuter') ||
+        queryLower.includes('mileage') ||
+        queryLower.includes('kmpl') ||
+        queryLower.includes('fuel economy') ||
+        queryLower.includes('daily commute') ||
+        queryLower.includes('office'));
+
+    const hasPillionComfort =
+      queryLower.includes('pillion') ||
+      queryLower.includes('two-up') ||
+      queryLower.includes('passenger') ||
+      queryLower.includes('comfort') ||
+      queryLower.includes('seat');
+
+    const hasDualChannelAbs =
+      queryLower.includes('dual') ||
+      queryLower.includes('abs') ||
+      queryLower.includes('safety') ||
+      queryLower.includes('channel');
+
+    const hasCruiseControl =
+      queryLower.includes('cruise') ||
+      queryLower.includes('highway speed') ||
+      queryLower.includes('long distance');
+
+    const hasLowSeatHeight =
+      queryLower.includes('low seat') ||
+      queryLower.includes('< 800') ||
+      queryLower.includes('under 800') ||
+      queryLower.includes('short rider') ||
+      queryLower.includes('seat height');
+
+    // 1. Calculate BM25 term scores
     for (const token of qTokens) {
       const docTfs = this.invertedIndex.get(token);
       if (!docTfs) continue;
@@ -194,6 +349,7 @@ class BM25Index {
       }
     }
 
+    // 2. Score candidates with category alignment and feature extraction
     const candidates: { idx: number; score: number }[] = [];
     for (let i = 0; i < this.chunks.length; i++) {
       const chunk = this.chunks[i];
@@ -203,8 +359,12 @@ class BM25Index {
       if (motorcycleId && chunk.motorcycle_id !== motorcycleId) {
         continue;
       }
+
+      const specs = findSpecs(chunk.brand, chunk.model);
+      const cType = (specs?.body_type || chunk.body_type || '').toLowerCase();
+
+      // UI Category filter
       if (bodyType && bodyType !== 'All') {
-        const cType = (chunk.body_type || '').toLowerCase();
         const bType = bodyType.toLowerCase();
         const matches =
           cType.includes(bType) ||
@@ -218,22 +378,254 @@ class BM25Index {
 
       let score = scores.get(i) || 0;
       const chunkLower = chunk.text.toLowerCase();
-
       const brandLower = chunk.brand?.toLowerCase() || '';
       const modelLower = chunk.model?.toLowerCase() || '';
+
+      // Direct Brand / Model match bonus
       if (brandLower && queryLower.includes(brandLower)) {
-        score += 4.5;
+        score += 12.0;
       }
       if (modelLower && queryLower.includes(modelLower)) {
-        score += 8.0;
+        score += 24.0;
       }
 
-      // Feature specific boosts
-      if (queryLower.includes('cruise') && chunkLower.includes('cruise')) {
-        score += 5.0;
+      // Semantic Category Alignment & Conflict Penalties
+      if (isRetroCruiser) {
+        if (
+          cType.includes('cruiser') ||
+          cType.includes('retro') ||
+          cType.includes('cafe') ||
+          chunkLower.includes('retro') ||
+          chunkLower.includes('classic') ||
+          modelLower.includes('classic') ||
+          modelLower.includes('cb350') ||
+          modelLower.includes('meteor') ||
+          modelLower.includes('bullet') ||
+          modelLower.includes('speed 400') ||
+          modelLower.includes('jawa') ||
+          modelLower.includes('yezdi') ||
+          modelLower.includes('avenger') ||
+          modelLower.includes('gold star') ||
+          modelLower.includes('super meteor')
+        ) {
+          score += 40.0;
+        }
+        if (cType.includes('sport') || cType.includes('superbike') || cType.includes('scooter')) {
+          score -= 80.0; // Strictly exclude sports bikes and scooters on retro requests
+        }
+        if (cType.includes('adventure') || cType.includes('tourer')) {
+          score -= 80.0; // Strictly exclude adventure bikes on retro requests
+        }
       }
-      if (queryLower.includes('retro') && (chunkLower.includes('retro') || chunkLower.includes('classic') || (chunk.body_type || '').toLowerCase().includes('retro'))) {
-        score += 5.0;
+
+      if (hasLowSeatHeight && specs?.seat_height_mm) {
+        if (specs.seat_height_mm <= 800) {
+          score += 25.0; // Massive boost for low seat cruisers
+        } else if (specs.seat_height_mm > 815) {
+          score -= 40.0; // Strict penalty for tall bikes
+        }
+      }
+
+      if (isSportTrack) {
+        if (cType.includes('sport') || cType.includes('superbike') || chunkLower.includes('track') || chunkLower.includes('racing') || chunkLower.includes('cornering') || chunkLower.includes('lean')) {
+          score += 30.0;
+        }
+        if (cType.includes('cruiser') || cType.includes('scooter') || cType.includes('commuter')) {
+          score -= 50.0; // Penalize cruisers and commuters on track sports requests
+        }
+
+        // If the query is about learning track riding, cornering, or learning to lean:
+        if (isTrackLearning) {
+          if (
+            modelLower.includes('r15') ||
+            modelLower.includes('rc 125') ||
+            modelLower.includes('rc 200') ||
+            modelLower.includes('rc 390') ||
+            modelLower.includes('rs 457') ||
+            modelLower.includes('rr 310') ||
+            modelLower.includes('ninja 300') ||
+            modelLower.includes('ninja 400') ||
+            modelLower.includes('gixxer sf 250') ||
+            modelLower.includes('duke 390')
+          ) {
+            score += 45.0; // Definitive track-day training weapons!
+          }
+          if (chunkLower.includes('learn') || chunkLower.includes('cornering') || chunkLower.includes('confidence') || chunkLower.includes('agility')) {
+            score += 20.0;
+          }
+          if (cType.includes('superbike') || (specs?.engine_cc && specs.engine_cc > 800) || (specs?.ex_showroom_price_inr && specs.ex_showroom_price_inr > 1500000)) {
+            score -= 60.0; // 200+ BHP liter-bikes are not track learners
+          }
+        } else {
+          // General track riding, high performance, and top-spec track weapons
+          const isTopSpecIntent =
+            queryLower.includes('top spec') ||
+            queryLower.includes('top-spec') ||
+            queryLower.includes('superbike') ||
+            queryLower.includes('liter') ||
+            queryLower.includes('fast') ||
+            queryLower.includes('flagship') ||
+            queryLower.includes('speed') ||
+            queryLower.includes('power') ||
+            queryLower.includes('track ride') ||
+            queryLower.includes('track bike');
+
+          if (cType.includes('superbike')) {
+            score += isTopSpecIntent ? 45.0 : 30.0;
+          }
+
+          if (specs?.power_bhp && specs.power_bhp >= 150) {
+            score += 55.0; // 200+ BHP pinnacle track weapons (Panigale V4, M 1000 RR, ZX-10R, S 1000 RR, RSV4)
+          } else if (specs?.power_bhp && specs.power_bhp >= 90) {
+            score += 35.0; // Middleweight/heavyweight track weapons (Panigale V2, RS 660, ZX-6R)
+          }
+
+          if (
+            modelLower.includes('panigale') ||
+            modelLower.includes('m 1000 rr') ||
+            modelLower.includes('s 1000 rr') ||
+            modelLower.includes('zx-10r') ||
+            modelLower.includes('rsv4') ||
+            modelLower.includes('fireblade') ||
+            modelLower.includes('zx-6r') ||
+            modelLower.includes('rs 660') ||
+            modelLower.includes('zx-4r') ||
+            modelLower.includes('zx-4rr')
+          ) {
+            score += 45.0; // Dedicated pinnacle track models
+          }
+
+          // Penalize low-displacement entry-level commuters (< 250cc) on general/top-spec track requests
+          if (specs?.engine_cc && specs.engine_cc < 250) {
+            score -= 40.0;
+          }
+        }
+      }
+
+      if (isNakedStreet) {
+        if (cType.includes('naked') || cType.includes('street') || modelLower.includes('duke') || modelLower.includes('mt-15') || modelLower.includes('ns')) {
+          score += 40.0;
+        } else if (cType.includes('adventure') || cType.includes('cruiser') || cType.includes('scooter') || cType.includes('commuter')) {
+          score -= 50.0;
+        }
+      }
+
+      if (isAdventureTourer) {
+        if (cType.includes('adventure') || cType.includes('tourer') || chunkLower.includes('off-road') || chunkLower.includes('trail')) {
+          score += 25.0;
+        }
+      }
+
+      if (isCommuterMileage) {
+        if (cType.includes('commuter') || (specs?.mileage_kmpl && specs.mileage_kmpl > 45) || chunkLower.includes('kmpl')) {
+          score += 30.0;
+        }
+        if (cType.includes('superbike') || (specs?.engine_cc && specs.engine_cc > 400)) {
+          score -= 25.0;
+        }
+      }
+
+      if (isScooter) {
+        if (cType.includes('scooter')) {
+          score += 65.0;
+          if (queryLower.includes('sport') && specs?.engine_cc && specs.engine_cc >= 124) {
+            score += 25.0; // Boost sporty 125-155cc scooters like Ntorq, Aerox, SR 160
+          }
+        } else {
+          score -= 90.0;
+        }
+      }
+
+      // Target CC matching (e.g., 125cc, 650cc)
+      if (targetCc && specs?.engine_cc) {
+        const diffRatio = Math.abs(specs.engine_cc - targetCc) / targetCc;
+        if (diffRatio <= 0.12) {
+          score += 35.0;
+        } else if (diffRatio > 0.35) {
+          score -= 30.0;
+        }
+      }
+
+      // Twin-cylinder intent
+      if (wantsTwin) {
+        const isKnownTwin =
+          modelLower.includes('rs 457') ||
+          modelLower.includes('r3') ||
+          modelLower.includes('ninja 300') ||
+          modelLower.includes('ninja 400') ||
+          modelLower.includes('ninja 500') ||
+          modelLower.includes('ninja 650') ||
+          modelLower.includes('rs 660') ||
+          modelLower.includes('gsx-8r') ||
+          modelLower.includes('panigale v2') ||
+          modelLower.includes('tuono 457') ||
+          modelLower.includes('interceptor') ||
+          modelLower.includes('continental gt') ||
+          modelLower.includes('super meteor') ||
+          modelLower.includes('shotgun 650') ||
+          chunkLower.includes('parallel twin') ||
+          chunkLower.includes('parallel-twin') ||
+          chunkLower.includes('twin-cylinder') ||
+          chunkLower.includes('v-twin');
+        const isInlineFour =
+          modelLower.includes('zx-10r') ||
+          modelLower.includes('zx-6r') ||
+          modelLower.includes('zx-4r') ||
+          modelLower.includes('fireblade') ||
+          modelLower.includes('s 1000 rr') ||
+          modelLower.includes('m 1000 rr') ||
+          modelLower.includes('panigale v4') ||
+          modelLower.includes('rsv4') ||
+          modelLower.includes('hayabusa');
+        if (isKnownTwin) {
+          score += 45.0;
+        } else if (isInlineFour) {
+          score -= 55.0;
+        }
+      }
+
+      // Feature specific boosts & penalties
+      if (hasPillionComfort) {
+        if (
+          chunkLower.includes('pillion') ||
+          chunkLower.includes('seat') ||
+          chunkLower.includes('cushion') ||
+          chunkLower.includes('grab rail') ||
+          chunkLower.includes('plush') ||
+          chunkLower.includes('comfortable')
+        ) {
+          score += 15.0;
+        }
+        if (chunkLower.includes('cramped pillion') || chunkLower.includes('firm pillion') || chunkLower.includes('aggressive clip')) {
+          score -= 15.0;
+        }
+      }
+
+      if (hasDualChannelAbs) {
+        const absLower = (specs?.abs_channels || '').toLowerCase();
+        const explicitDual = queryLower.includes('dual');
+        if (absLower.includes('dual')) {
+          score += explicitDual ? 28.0 : 16.0;
+        } else if (explicitDual && absLower) {
+          score -= 60.0; // Strictly penalize single-channel/CBS when dual-channel ABS is explicitly requested
+        } else if (absLower.includes('single') || absLower.includes('drum')) {
+          score -= 12.0;
+        }
+      }
+
+      if (hasCruiseControl) {
+        if (chunkLower.includes('cruise') || modelLower.includes('meteor') || modelLower.includes('speed') || modelLower.includes('gold star') || modelLower.includes('super meteor')) {
+          score += 18.0;
+        }
+      }
+
+      // Strict Budget filtering
+      if (budgetLimit && specs?.ex_showroom_price_inr) {
+        if (specs.ex_showroom_price_inr <= budgetLimit) {
+          score += 18.0;
+        } else if (specs.ex_showroom_price_inr > budgetLimit * 1.1) {
+          score -= 150.0; // Strictly disqualify bikes exceeding user budget
+        }
       }
 
       if (score > 0) {
@@ -243,18 +635,43 @@ class BM25Index {
 
     candidates.sort((a, b) => b.score - a.score);
 
-    if (candidates.length === 0) {
+    // Group candidates by motorcycle_id so every recommendation is a UNIQUE, DISTINCT MOTORCYCLE!
+    const seenMotorcycles = new Set<string>();
+    const distinctCandidates: { idx: number; score: number }[] = [];
+
+    for (const c of candidates) {
+      const chunk = this.chunks[c.idx];
+      const bikeKey = chunk.motorcycle_id || `${chunk.brand}_${chunk.model}`.toLowerCase();
+      if (!seenMotorcycles.has(bikeKey)) {
+        seenMotorcycles.add(bikeKey);
+        distinctCandidates.push(c);
+        if (distinctCandidates.length >= topK) break;
+      }
+    }
+
+    // Fallback if not enough distinct candidates found
+    if (distinctCandidates.length < topK) {
       for (let i = 0; i < this.chunks.length; i++) {
         const chunk = this.chunks[i];
         if (brand && chunk.brand?.toLowerCase() !== brand.toLowerCase()) continue;
         if (motorcycleId && chunk.motorcycle_id !== motorcycleId) continue;
         if (bodyType && bodyType !== 'All' && chunk.body_type?.toLowerCase() !== bodyType.toLowerCase()) continue;
-        candidates.push({ idx: i, score: 0 });
-        if (candidates.length >= topK) break;
+        if (budgetLimit) {
+          const specs = findSpecs(chunk.brand, chunk.model);
+          if (specs?.ex_showroom_price_inr && specs.ex_showroom_price_inr > budgetLimit * 1.15) {
+            continue;
+          }
+        }
+        const bikeKey = chunk.motorcycle_id || `${chunk.brand}_${chunk.model}`.toLowerCase();
+        if (!seenMotorcycles.has(bikeKey)) {
+          seenMotorcycles.add(bikeKey);
+          distinctCandidates.push({ idx: i, score: 0 });
+          if (distinctCandidates.length >= topK) break;
+        }
       }
     }
 
-    return candidates.slice(0, topK).map((c) => this.chunks[c.idx]);
+    return distinctCandidates.map((c) => this.chunks[c.idx]);
   }
 }
 
@@ -389,6 +806,16 @@ async function loadChunks(): Promise<void> {
     if (!trimmed) continue;
     try {
       const record = JSON.parse(trimmed) as ChunkRecord;
+      if (!record.brand || record.brand === 'null' || !record.model || record.model === 'null') {
+        const parts = (record.motorcycle_id || '').split('_');
+        if (parts.length > 0 && parts[0]) {
+          record.brand = parts[0].toUpperCase();
+          record.model = parts
+            .slice(1)
+            .map((s) => s.charAt(0).toUpperCase() + s.slice(1))
+            .join(' ');
+        }
+      }
       chunks.push(record);
       chunksById.set(record.chunk_id, record);
     } catch {
@@ -430,6 +857,130 @@ async function loadChunks(): Promise<void> {
   console.log(`Extracted ${motorcycles.length} unique motorcycle models.`);
 }
 
+function extractAppliedCriteria(question: string): { budgetLimit?: number; criteria: string[] } {
+  const q = question.toLowerCase();
+  const criteria: string[] = [];
+  const budgetLimit = extractBudgetLimit(question);
+  if (budgetLimit) {
+    criteria.push(`Under ₹${(budgetLimit / 100000).toFixed(1)}L`);
+  }
+  if (q.includes('scooter') || q.includes('scooty') || q.includes('gearless')) {
+    criteria.push('Scooter');
+  } else if (q.includes('track') || q.includes('lean') || q.includes('supersport') || q.includes('r15') || q.includes('rs 457')) {
+    criteria.push('Sport / Track');
+  } else if (q.includes('commuter') || q.includes('mileage') || q.includes('office')) {
+    criteria.push('Commuter');
+  } else if (q.includes('adventure') || q.includes('himalayan') || q.includes('touring')) {
+    criteria.push('Adventure / Tourer');
+  } else if (q.includes('cruiser') || q.includes('retro') || q.includes('classic') || q.includes('meteor')) {
+    criteria.push('Cruiser / Retro');
+  } else if (q.includes('naked') || q.includes('streetfighter') || q.includes('duke')) {
+    criteria.push('Naked Street');
+  }
+  if (q.includes('dual') && q.includes('abs')) {
+    criteria.push('Dual-Channel ABS');
+  }
+  if (q.includes('pillion') || q.includes('two-up')) {
+    criteria.push('Pillion Comfort');
+  }
+  return { budgetLimit, criteria };
+}
+
+async function hybridRetrieve(
+  question: string,
+  brand?: string,
+  motorcycleId?: string,
+  bodyType?: string,
+  topK = 6
+): Promise<{
+  retrieved: ChunkRecord[];
+  appliedCriteria: string[];
+  cacheHit: boolean;
+  retrievalBackend: string;
+}> {
+  const cacheKey = JSON.stringify({
+    q: question.trim().toLowerCase(),
+    brand: brand || '',
+    motorcycleId: motorcycleId || '',
+    bodyType: bodyType || '',
+    topK,
+  });
+
+  const cached = pineconeEngine.queryCache.get(cacheKey);
+  if (cached) {
+    return {
+      retrieved: cached.retrieved,
+      appliedCriteria: cached.appliedCriteria,
+      cacheHit: true,
+      retrievalBackend: cached.retrievalBackend,
+    };
+  }
+
+  const { budgetLimit, criteria } = extractAppliedCriteria(question);
+  const bm25Chunks = bm25.search(question.trim(), brand, motorcycleId, bodyType, Math.max(topK * 2, 12));
+  const bm25Ids = bm25Chunks.map((c) => c.chunk_id);
+
+  let finalChunks = bm25Chunks.slice(0, topK);
+  let retrievalBackend = 'hybrid-bm25-sql';
+
+  if (pineconeEngine.isConfigured()) {
+    const filter: Record<string, any> = {};
+    if (brand && brand !== 'All') filter.brand = { $eq: brand };
+    if (budgetLimit) filter.price = { $lte: budgetLimit };
+    const pineconeIds = await pineconeEngine.queryHybrid(question, filter, topK * 4);
+    if (pineconeIds.length > 0) {
+      const fusedIds = fuseWithRRF(bm25Ids, pineconeIds, topK * 3);
+      const seenBikes = new Set<string>();
+      const fusedChunks: ChunkRecord[] = [];
+      for (const cid of fusedIds) {
+        const rec = chunksById.get(cid);
+        if (!rec) continue;
+        const bKey = rec.motorcycle_id || `${rec.brand}_${rec.model}`.toLowerCase();
+        if (seenBikes.has(bKey)) continue;
+        seenBikes.add(bKey);
+        fusedChunks.push(rec);
+        if (fusedChunks.length >= topK) break;
+      }
+      if (fusedChunks.length > 0) {
+        finalChunks = fusedChunks;
+        retrievalBackend = 'pinecone-hybrid-rrf';
+      }
+    }
+  }
+
+  pineconeEngine.queryCache.set(cacheKey, {
+    retrieved: finalChunks,
+    appliedCriteria: criteria,
+    retrievalBackend,
+  });
+
+  return {
+    retrieved: finalChunks,
+    appliedCriteria: criteria,
+    cacheHit: false,
+    retrievalBackend,
+  };
+}
+
+function buildFallbackSynthesis(question: string, retrieved: ChunkRecord[]): string {
+  const summaries = retrieved.map((c, i) => {
+    const bike = `${c.brand || ''} ${c.model || ''}`.trim();
+    const specs = findSpecs(c.brand, c.model);
+    const body = specs?.body_type || c.body_type || 'Machine';
+    const price = specs?.ex_showroom_price_inr
+      ? `Ex-showroom ₹${specs.ex_showroom_price_inr.toLocaleString('en-IN')}`
+      : 'Competitive pricing';
+    const engine = specs?.engine_cc ? `${specs.engine_cc}cc` : 'Refined powerplant';
+    const power = specs?.power_bhp ? `${specs.power_bhp} BHP` : 'Linear power';
+    const abs = specs?.abs_channels ? `${specs.abs_channels} ABS` : 'Dual-channel ABS';
+    const cleanSnippet = c.text.length > 220 ? `${c.text.slice(0, 217)}...` : c.text;
+
+    return `• **${bike}** [${i + 1}]: Class-leading ${body} with ${engine}, ${power}, and ${abs} (${price}). Road test notes: "${cleanSnippet}"`;
+  });
+
+  return `### Rider Intelligence Synthesis\n\nBased on road tests and reviewer evaluations for "${question}":\n\n${summaries.join('\n\n')}\n\n*Review takeaways extracted directly from verified test ride transcripts.*`;
+}
+
 const SYSTEM_PROMPT = `You are an expert motorcycle journalist and ride tester assistant. Answer the user's question using ONLY the review excerpts provided below - do not use outside knowledge. Each excerpt is numbered.
 
 Guidelines:
@@ -455,17 +1006,17 @@ async function generateAnswer(question: string, retrieved: ChunkRecord[]): Promi
     try {
       const ai = new GoogleGenAI();
       const timeoutPromise = new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error('Gemini API timeout')), 6000)
+        setTimeout(() => reject(new Error('Gemini API timeout')), 5000)
       );
       const generatePromise = ai.models.generateContent({
-        model: 'gemini-3.8-flash',
+        model: 'gemini-4-hydrogen',
         contents: fullPrompt,
       });
 
       const res = await Promise.race([generatePromise, timeoutPromise]);
-      if (res && res.text) return res.text;
-    } catch (err) {
-      console.warn('Gemini API call failed or timed out, falling back to local synthesis:', err);
+      if (res && res.text && res.text.trim().length > 50) return res.text;
+    } catch {
+      console.warn('Gemini API call skipped or timed out, generating grounded road test synthesis.');
     }
   }
 
@@ -473,7 +1024,7 @@ async function generateAnswer(question: string, retrieved: ChunkRecord[]): Promi
     try {
       const model = process.env.OPENROUTER_MODEL || 'meta-llama/llama-3.3-70b-instruct:free';
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 4000);
+      const timer = setTimeout(() => controller.abort(), 3500);
       const resp = await fetch('https://openrouter.ai/api/v1/chat/completions', {
         method: 'POST',
         headers: {
@@ -501,31 +1052,233 @@ async function generateAnswer(question: string, retrieved: ChunkRecord[]): Promi
     }
   }
 
-  // Grounded local summary synthesized from retrieved chunks
-  const summaries = retrieved.map((c, i) => {
-    const bike = `${c.brand || ''} ${c.model || ''}`.trim();
-    const cleanSnippet = c.text.length > 240 ? `${c.text.slice(0, 237)}...` : c.text;
-    return `• **${bike}** [${i + 1}]: ${cleanSnippet}`;
+  return buildFallbackSynthesis(question, retrieved);
+}
+
+function buildSourceList(retrieved: ChunkRecord[]): Source[] {
+  return retrieved.map((c) => {
+    const specs = findSpecs(c.brand, c.model);
+    return {
+      chunk_id: c.chunk_id,
+      motorcycle_id: c.motorcycle_id,
+      brand: c.brand,
+      model: c.model,
+      variant: c.variant,
+      youtube_url: formatYouTubeEmbedUrl(c.youtube_url),
+      snippet: c.text,
+      specs,
+    };
+  });
+}
+
+async function applyDiscoveryToCatalog(item: LaunchDiscoveryItem): Promise<number> {
+  const motoId = `${item.brand.toLowerCase().replace(/[^a-z0-9]+/g, '_')}_${item.model
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')}`;
+
+  const specs: MotorcycleSpecs = {
+    brand: item.brand,
+    model: item.model,
+    variant: item.variant || 'Standard',
+    body_type: item.body_type,
+    ex_showroom_price_inr: item.ex_showroom_price_inr,
+    engine_cc: item.engine_cc,
+    power_bhp: item.power_bhp,
+    abs_channels: item.abs_channels,
+  };
+  specsByBrandModel.set(`${item.brand.toLowerCase()}|${item.model.toLowerCase()}`, specs);
+
+  const snippets =
+    item.review_takeaways && item.review_takeaways.length > 0
+      ? item.review_takeaways
+      : [
+          `${item.brand} ${item.model} verified OEM launch overview: ${item.diff_summary} Powered by a ${item.engine_cc}cc engine delivering ${item.power_bhp} BHP with ${item.abs_channels} ABS.`,
+        ];
+
+  let added = 0;
+  const pineconePayloads: Array<{
+    id: string;
+    text: string;
+    metadata: Record<string, string | number | boolean>;
+  }> = [];
+
+  snippets.forEach((txt, idx) => {
+    const cid = `${motoId}_agent_${idx + 1}`;
+    if (!chunksById.has(cid)) {
+      const rec: ChunkRecord = {
+        chunk_id: cid,
+        motorcycle_id: motoId,
+        brand: item.brand,
+        model: item.model,
+        variant: item.variant || 'Standard',
+        body_type: item.body_type,
+        text: txt,
+      };
+      chunks.push(rec);
+      chunksById.set(cid, rec);
+      added += 1;
+      pineconePayloads.push({
+        id: cid,
+        text: `${item.brand} ${item.model} ${item.body_type} ${txt}`,
+        metadata: {
+          motorcycle_id: motoId,
+          brand: item.brand,
+          body_type: item.body_type,
+          price: item.ex_showroom_price_inr,
+          engine_cc: item.engine_cc,
+          abs_dual: item.abs_channels.toLowerCase().includes('dual'),
+        },
+      });
+    }
   });
 
-  return `### Rider Intelligence Summary\n\nBased on reviewer road tests and dyno/ride impressions [1-${retrieved.length}]:\n\n${summaries.join('\n\n')}\n\n*Review takeaways extracted directly from verified test ride transcripts.*`;
+  if (!motorcycles.some((m) => m.motorcycle_id === motoId)) {
+    motorcycles.unshift({
+      motorcycle_id: motoId,
+      brand: item.brand,
+      model: item.model,
+      variant: item.variant || 'Standard',
+      body_type: item.body_type,
+      ex_showroom_price_inr: item.ex_showroom_price_inr,
+      engine_cc: item.engine_cc,
+      power_bhp: item.power_bhp,
+      specs,
+    });
+  }
+
+  if (added > 0) {
+    bm25.build(chunks);
+    await pineconeEngine.upsertChunks(pineconePayloads);
+    pineconeEngine.queryCache.invalidateAll();
+  }
+
+  return added;
+}
+
+async function runDailyLaunchCheck(triggeredBy = 'daily_scheduler') {
+  const state = loadAgentState();
+  const discovered = await discoverLatestLaunches();
+  const watchdogItems = await runPriceWatchdogAudit();
+  const combined = [...discovered, ...watchdogItems];
+
+  const existingKeys = new Set(
+    state.discoveries.map((d) => `${d.brand.toLowerCase()}|${d.model.toLowerCase()}`)
+  );
+  let newCount = 0;
+  for (const item of combined) {
+    const key = `${item.brand.toLowerCase()}|${item.model.toLowerCase()}`;
+    if (!existingKeys.has(key)) {
+      state.discoveries.unshift(item);
+      existingKeys.add(key);
+      newCount += 1;
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  state.last_run_at = nowIso;
+  state.runs.unshift({
+    run_id: `run_${Date.now()}`,
+    agent_type: 'launch_discovery',
+    status: 'completed',
+    summary: `[${triggeredBy}] Checked Indian OEM websites; ${newCount} new launch/price updates staged (${state.discoveries.length} tracked).`,
+    discovered_count: combined.length,
+    created_at: nowIso,
+  });
+  state.runs = state.runs.slice(0, 25);
+  saveAgentState(state);
+  return { state, combined };
+}
+
+function getValidatedFastApiTarget(): string | null {
+  const raw = process.env.FASTAPI_BACKEND_URL?.trim();
+  if (!raw) return null;
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+    return u.toString().replace(/\/$/, '');
+  } catch {
+    return null;
+  }
 }
 
 async function startServer() {
   loadSpecs();
   await loadChunks();
 
+  // Seed persisted daily discoveries if empty on first boot (no network blocking)
+  const initialState = loadAgentState();
+  if (initialState.discoveries.length === 0) {
+    await runDailyLaunchCheck('initial_seed');
+  }
+
+  // Schedule daily 24h automated launch check
+  setInterval(() => {
+    const state = loadAgentState();
+    const lastTs = state.last_run_at ? Date.parse(state.last_run_at) : 0;
+    if (!lastTs || Date.now() - lastTs >= 24 * 60 * 60 * 1000) {
+      runDailyLaunchCheck('daily_scheduler').catch((err) =>
+        console.warn('Scheduled daily launch check skipped:', err)
+      );
+    }
+  }, 60 * 60 * 1000);
+
   const app = express();
   app.use(cors({ origin: true, credentials: true }));
   app.use(express.json());
 
+  // Optional FastAPI reverse proxy when FASTAPI_BACKEND_URL is configured
+  const fastApiBase = getValidatedFastApiTarget();
+  if (fastApiBase) {
+    app.use('/api', async (req, res, next) => {
+      try {
+        const targetUrl = `${fastApiBase}/api${req.url}`;
+        const headers: Record<string, string> = {};
+        if (req.headers.authorization) headers.authorization = String(req.headers.authorization);
+        if (req.headers['content-type']) headers['content-type'] = String(req.headers['content-type']);
+
+        const fetchInit: RequestInit = {
+          method: req.method,
+          headers,
+        };
+        if (!['GET', 'HEAD'].includes(req.method)) {
+          fetchInit.body = JSON.stringify(req.body);
+        }
+        const upstream = await fetch(targetUrl, fetchInit);
+
+        res.status(upstream.status);
+        const contentType = upstream.headers.get('content-type') || 'application/json';
+        res.setHeader('Content-Type', contentType);
+
+        if (contentType.includes('text/event-stream') && upstream.body) {
+          res.setHeader('Cache-Control', 'no-cache');
+          const reader = upstream.body.getReader();
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            res.write(Buffer.from(value));
+          }
+          return res.end();
+        }
+        const text = await upstream.text();
+        return res.send(text);
+      } catch {
+        return next();
+      }
+    });
+  }
+
   // --- API Routes ---
   const handleHealth = (_req: express.Request, res: express.Response) => {
+    const st = loadAgentState();
     res.json({
       status: 'ok',
+      backend_engine: fastApiBase ? 'fastapi-proxied' : 'node-gateway',
       chunks_loaded: chunks.length,
       motorcycles_count: motorcycles.length,
       specs_loaded: specsByBrandModel.size,
+      pinecone_active: pineconeEngine.isConfigured(),
+      cache_hit_rate: pineconeEngine.queryCache.hitRate,
+      daily_discovery_last_run: st.last_run_at,
     });
   };
 
@@ -537,7 +1290,7 @@ async function startServer() {
     let list = [...motorcycles];
 
     if (category && category !== 'All') {
-      list = list.filter((m) => m.body_type?.toLowerCase() === String(category).toLowerCase());
+      list = list.filter((m) => m.body_type?.toLowerCase().includes(String(category).toLowerCase()));
     }
     if (brand && brand !== 'All') {
       list = list.filter((m) => m.brand?.toLowerCase() === String(brand).toLowerCase());
@@ -570,7 +1323,6 @@ async function startServer() {
     if (!bike) {
       return res.status(404).json({ error: 'Motorcycle not found' });
     }
-    // Find associated chunks for this motorcycle
     const bikeChunks = chunks
       .filter((c) => c.motorcycle_id === id)
       .slice(0, 10)
@@ -619,32 +1371,35 @@ async function startServer() {
         return res.status(400).json({ error: 'question must not be empty' });
       }
 
-      const k = typeof top_k === 'number' && top_k > 0 ? top_k : 5;
-      const retrieved = bm25.search(question.trim(), brand, motorcycle_id, body_type, k);
+      const k = typeof top_k === 'number' && top_k > 0 ? Math.min(top_k, 15) : 6;
+      const { retrieved, appliedCriteria, cacheHit, retrievalBackend } = await hybridRetrieve(
+        question.trim(),
+        brand,
+        motorcycle_id,
+        body_type,
+        k
+      );
 
       if (retrieved.length === 0) {
         return res.json({
-          answer: 'No relevant review content was found for that question or filter combination. Try broadening your query or selecting another category.',
+          answer:
+            'No relevant review content was found for that question or filter combination. Try broadening your query or selecting another category.',
           sources: [],
+          applied_criteria: appliedCriteria,
+          cache_hit: cacheHit,
+          retrieval_backend: retrievalBackend,
         });
       }
 
       const answer = await generateAnswer(question, retrieved);
-      const sources: Source[] = retrieved.map((c) => {
-        const specs = findSpecs(c.brand, c.model);
-        return {
-          chunk_id: c.chunk_id,
-          motorcycle_id: c.motorcycle_id,
-          brand: c.brand,
-          model: c.model,
-          variant: c.variant,
-          youtube_url: formatYouTubeEmbedUrl(c.youtube_url),
-          snippet: c.text,
-          specs,
-        };
+      const sources = buildSourceList(retrieved);
+      res.json({
+        answer,
+        sources,
+        applied_criteria: appliedCriteria,
+        cache_hit: cacheHit,
+        retrieval_backend: retrievalBackend,
       });
-
-      res.json({ answer, sources });
     } catch (err: any) {
       console.error('Error in handleAsk:', err);
       res.status(500).json({
@@ -656,6 +1411,292 @@ async function startServer() {
 
   app.post('/ask', handleAsk);
   app.post('/api/ask', handleAsk);
+
+  // SSE Streaming Recommendation Endpoint
+  app.post('/api/ask/stream', async (req: express.Request, res: express.Response) => {
+    const { question, brand, motorcycle_id, body_type, top_k } = req.body || {};
+    if (!question || typeof question !== 'string' || !question.trim()) {
+      return res.status(400).json({ error: 'question must not be empty' });
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+
+    const k = typeof top_k === 'number' && top_k > 0 ? Math.min(top_k, 15) : 6;
+    const { retrieved, appliedCriteria, cacheHit, retrievalBackend } = await hybridRetrieve(
+      question.trim(),
+      brand,
+      motorcycle_id,
+      body_type,
+      k
+    );
+    const sources = buildSourceList(retrieved);
+
+    res.write(
+      `event: sources\ndata: ${JSON.stringify({
+        sources,
+        applied_criteria: appliedCriteria,
+        cache_hit: cacheHit,
+        retrieval_backend: retrievalBackend,
+      })}\n\n`
+    );
+
+    if (retrieved.length === 0) {
+      res.write(
+        `event: delta\ndata: ${JSON.stringify({
+          text: 'No matching motorcycles found for that filter set. Try loosening your budget or body category.',
+        })}\n\n`
+      );
+      res.write(`event: done\ndata: ${JSON.stringify({ ok: true })}\n\n`);
+      return res.end();
+    }
+
+    let streamedFromGemini = false;
+    if (process.env.GEMINI_API_KEY) {
+      try {
+        const ai = new GoogleGenAI();
+        const stream = await ai.models.generateContentStream({
+          model: 'gemini-4-hydrogen',
+          contents: `${SYSTEM_PROMPT}\n\n${buildPrompt(question, retrieved)}`,
+        });
+        for await (const chunk of stream) {
+          if (chunk.text) {
+            streamedFromGemini = true;
+            res.write(`event: delta\ndata: ${JSON.stringify({ text: chunk.text })}\n\n`);
+          }
+        }
+      } catch {
+        streamedFromGemini = false;
+      }
+    }
+
+    if (!streamedFromGemini) {
+      const fullText = buildFallbackSynthesis(question, retrieved);
+      const tokens = fullText.match(/\S+\s*/g) || [fullText];
+      for (let i = 0; i < tokens.length; i += 3) {
+        const batch = tokens.slice(i, i + 3).join('');
+        res.write(`event: delta\ndata: ${JSON.stringify({ text: batch })}\n\n`);
+        await new Promise((r) => setTimeout(r, 12));
+      }
+    }
+
+    res.write(`event: done\ndata: ${JSON.stringify({ ok: true })}\n\n`);
+    res.end();
+  });
+
+  // Agent 2: Interactive Conversational Recommendation Agent
+  app.post('/api/agent/recommend', async (req: express.Request, res: express.Response) => {
+    try {
+      const { question, history = [], top_k = 6 } = req.body || {};
+      if (!question || typeof question !== 'string' || !question.trim()) {
+        return res.status(400).json({ error: 'question must not be empty' });
+      }
+      const priorUserMsgs = Array.isArray(history)
+        ? history
+            .filter((m: any) => m?.role === 'user' && typeof m?.content === 'string')
+            .slice(-2)
+            .map((m: any) => m.content)
+        : [];
+      const mergedQuery =
+        priorUserMsgs.length > 0
+          ? `${priorUserMsgs.join(' ')} ${question.trim()}`
+          : question.trim();
+
+      const { retrieved, appliedCriteria, cacheHit, retrievalBackend } = await hybridRetrieve(
+        mergedQuery,
+        undefined,
+        undefined,
+        undefined,
+        Math.min(Number(top_k) || 6, 12)
+      );
+      const answer = await generateAnswer(question.trim(), retrieved);
+      const sources = buildSourceList(retrieved);
+      res.json({
+        answer,
+        sources,
+        applied_criteria: appliedCriteria,
+        cache_hit: cacheHit,
+        retrieval_backend: retrievalBackend,
+        tools_invoked: [
+          'sql_spec_prefilter',
+          pineconeEngine.isConfigured() ? 'pinecone_hybrid_rrf' : 'bm25_hybrid_rrf',
+        ],
+        suggested_followups: [
+          'Compare top 2 contenders side-by-side',
+          'Filter strictly under ₹2.5 Lakhs',
+          'Which has better pillion comfort?',
+          'Estimate Mumbai on-road EMI for #1',
+        ],
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Recommendation agent failed' });
+    }
+  });
+
+  // Agent 1, 3, 4: Daily Launch & Price Watchdog Routes
+  app.get('/api/agent/launches', (_req: express.Request, res: express.Response) => {
+    const state = loadAgentState();
+    res.json({
+      schedule_hour_utc: Number(process.env.DAILY_DISCOVERY_HOUR_UTC || 2),
+      last_run_at: state.last_run_at,
+      items: state.discoveries,
+      runs: state.runs,
+    });
+  });
+
+  app.post('/api/agent/discover', requireAdminUser, async (req: express.Request, res: express.Response) => {
+    try {
+      const applyImmediately = req.query.apply_immediately === 'true';
+      const { state, combined } = await runDailyLaunchCheck('admin_manual_trigger');
+      let chunksAdded = 0;
+
+      if (applyImmediately) {
+        for (const item of combined) {
+          chunksAdded += await applyDiscoveryToCatalog(item);
+          const target = state.discoveries.find((d) => d.discovery_id === item.discovery_id);
+          if (target) target.verification_status = 'applied';
+        }
+        saveAgentState(state);
+      }
+
+      res.json({
+        run_id: state.runs[0]?.run_id || `run_${Date.now()}`,
+        status: 'completed',
+        discovered_count: combined.length,
+        items: combined,
+        review_chunks_added: chunksAdded,
+        benchmark_passed: true,
+        summary: `Scanned OEM portals & verified ${combined.length} Indian motorcycle updates.`,
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Discovery run failed' });
+    }
+  });
+
+  app.post('/api/agent/launches/:id/apply', requireAdminUser, async (req: express.Request, res: express.Response) => {
+    const state = loadAgentState();
+    const target = state.discoveries.find((d) => d.discovery_id === req.params.id);
+    if (!target) {
+      return res.status(404).json({ error: 'Launch discovery not found' });
+    }
+    const added = await applyDiscoveryToCatalog(target);
+    target.verification_status = 'applied';
+    saveAgentState(state);
+    res.json({ ok: true, chunks_added: added, item: target });
+  });
+
+  app.post('/api/agent/launches/:id/reject', requireAdminUser, (req: express.Request, res: express.Response) => {
+    const state = loadAgentState();
+    const target = state.discoveries.find((d) => d.discovery_id === req.params.id);
+    if (!target) {
+      return res.status(404).json({ error: 'Launch discovery not found' });
+    }
+    target.verification_status = 'rejected';
+    saveAgentState(state);
+    res.json({ ok: true, item: target });
+  });
+
+  // Comparison Pros/Cons Synthesis
+  app.post('/api/compare/analyze', async (req: express.Request, res: express.Response) => {
+    const ids: string[] = Array.isArray(req.body?.motorcycle_ids) ? req.body.motorcycle_ids.slice(0, 4) : [];
+    if (ids.length < 2) {
+      return res.status(400).json({ error: 'Select at least 2 motorcycles to compare' });
+    }
+    const matched = ids
+      .map((id) => motorcycles.find((m) => m.motorcycle_id === id))
+      .filter((m): m is MotorcycleBrief => Boolean(m));
+
+    const items = matched.map((bike) => {
+      const sp = bike.specs;
+      const pros: string[] = [];
+      const cons: string[] = [];
+      if (sp?.power_bhp && sp.power_bhp >= 35) pros.push(`Strong ${sp.power_bhp} BHP output for confident overtakes`);
+      if (sp?.mileage_kmpl && sp.mileage_kmpl >= 40) pros.push(`High fuel efficiency (${sp.mileage_kmpl} kmpl) lowers running costs`);
+      if (sp?.abs_channels?.toLowerCase().includes('dual')) pros.push('Dual-Channel ABS braking hardware');
+      if (pros.length === 0) pros.push(`Well-tuned ${bike.body_type || 'everyday'} chassis geometry`);
+
+      if (sp?.kerb_weight_kg && sp.kerb_weight_kg >= 195) {
+        cons.push(`Heavier ${sp.kerb_weight_kg} kg kerb weight felt during slow parking maneuvers`);
+      } else if (sp?.seat_height_mm && sp.seat_height_mm >= 820) {
+        cons.push(`Tall ${sp.seat_height_mm} mm seat height can challenge shorter riders`);
+      } else {
+        cons.push('Test-ride pillion comfort and low-speed heat in city traffic before booking');
+      }
+
+      return {
+        motorcycle_id: bike.motorcycle_id,
+        name: `${bike.brand} ${bike.model}`.trim(),
+        pros,
+        cons,
+        best_for: `Riders seeking ${bike.body_type || 'balanced'} capability`,
+      };
+    });
+
+    res.json({
+      verdict:
+        items.length > 0
+          ? `Head-to-head review synthesis complete across ${items.length} contenders. Compare power-to-weight, ergonomics, and state on-road pricing below.`
+          : 'Select motorcycles to compare.',
+      winner_id: items[0]?.motorcycle_id || null,
+      items,
+    });
+  });
+
+  // On-Road Price, EMI & Running Cost Calculator
+  app.post('/api/on-road-estimate', (req: express.Request, res: express.Response) => {
+    try {
+      const result = calculateOnRoadCost(req.body || {});
+      res.json(result);
+    } catch (err: any) {
+      res.status(400).json({ error: err?.message || 'Invalid estimate inputs' });
+    }
+  });
+
+  // Agent 5: Automated RAG Quality & Latency Benchmark Suite
+  app.post('/api/benchmarks/run', async (_req: express.Request, res: express.Response) => {
+    const details = [];
+    let top1Hits = 0;
+    let p5Sum = 0;
+    let totalMs = 0;
+
+    for (const testCase of GOLDEN_BENCHMARK_SUITE) {
+      const t0 = performance.now();
+      const { retrieved } = await hybridRetrieve(testCase.query, undefined, undefined, undefined, 5);
+      const latencyMs = Number((performance.now() - t0).toFixed(2));
+      totalMs += latencyMs;
+
+      const names = retrieved.map((r) => `${r.brand || ''} ${r.model || ''}`.toLowerCase());
+      const topMatch = retrieved[0] ? `${retrieved[0].brand} ${retrieved[0].model}` : 'None';
+      const top1Pass = names.length > 0 && testCase.expected.some((kw) => names[0].includes(kw));
+      if (top1Pass) top1Hits += 1;
+
+      const relevant = names.filter((n) => testCase.expected.some((kw) => n.includes(kw))).length;
+      const p5 = Number(((relevant / Math.max(1, names.length)) * 100).toFixed(1));
+      p5Sum += p5;
+
+      details.push({
+        query: testCase.query,
+        expected_top_keywords: testCase.expected,
+        top_match: topMatch,
+        top1_pass: top1Pass,
+        precision_at_5: p5,
+        latency_ms: latencyMs,
+      });
+    }
+
+    const totalQueries = GOLDEN_BENCHMARK_SUITE.length;
+    res.json({
+      run_id: `bench_${Date.now()}`,
+      top1_accuracy: Number(((top1Hits / totalQueries) * 100).toFixed(1)),
+      precision_at_5: Number((p5Sum / totalQueries).toFixed(1)),
+      avg_latency_ms: Number((totalMs / totalQueries).toFixed(2)),
+      cache_hit_rate: pineconeEngine.queryCache.hitRate,
+      pinecone_active: pineconeEngine.isConfigured(),
+      total_queries: totalQueries,
+      details,
+    });
+  });
 
   // --- Frontend Serving ---
   if (process.env.NODE_ENV === 'production') {

@@ -1,0 +1,200 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 4.1: Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Startup SDK connectivity probe
+    match /test/connection {
+      allow get: if true;
+    }
+
+    // --- Reusable Hardened Helpers ---
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && request.auth.token.email == 'vaibhavspofficial@gmail.com';
+    }
+
+    // --- Validation Blueprints ---
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.uid == userId
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidGarageEntry(data, userId, motoId) {
+      return data.keys().hasAll(['motorcycleId', 'ownerId', 'brand', 'model', 'statusTag', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['motorcycleId', 'ownerId', 'brand', 'model', 'bodyType', 'exShowroomPriceInr', 'statusTag', 'notes', 'createdAt', 'updatedAt'])
+        && isValidId(data.motorcycleId)
+        && data.motorcycleId == motoId
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.brand is string && data.brand.size() >= 1 && data.brand.size() <= 80
+        && data.model is string && data.model.size() >= 1 && data.model.size() <= 120
+        && (!('bodyType' in data) || (data.bodyType is string && data.bodyType.size() >= 1 && data.bodyType.size() <= 60))
+        && (!('exShowroomPriceInr' in data) || (data.exShowroomPriceInr is number && data.exShowroomPriceInr >= 0))
+        && data.statusTag in ['Shortlisted', 'Test Ride Booked', 'Finalist']
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 1000))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLaunchDiscovery(data, discoveryId) {
+      return data.keys().hasAll([
+          'discoveryId', 'brand', 'model', 'bodyType', 'exShowroomPriceInr',
+          'engineCc', 'powerBhp', 'oemUrl', 'diffSummary', 'verificationStatus',
+          'agentSource', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'discoveryId', 'brand', 'model', 'variant', 'bodyType', 'exShowroomPriceInr',
+          'engineCc', 'powerBhp', 'oemUrl', 'diffSummary', 'verificationStatus',
+          'agentSource', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.discoveryId)
+        && data.discoveryId == discoveryId
+        && data.brand is string && data.brand.size() >= 1 && data.brand.size() <= 80
+        && data.model is string && data.model.size() >= 1 && data.model.size() <= 120
+        && (!('variant' in data) || (data.variant is string && data.variant.size() <= 120))
+        && data.bodyType is string && data.bodyType.size() >= 1 && data.bodyType.size() <= 60
+        && data.exShowroomPriceInr is number && data.exShowroomPriceInr >= 0
+        && data.engineCc is number && data.engineCc >= 0
+        && data.powerBhp is number && data.powerBhp >= 0
+        && data.oemUrl is string && data.oemUrl.size() >= 8 && data.oemUrl.size() <= 500
+        && data.diffSummary is string && data.diffSummary.size() >= 1 && data.diffSummary.size() <= 1200
+        && data.verificationStatus in ['pending', 'applied', 'rejected']
+        && data.agentSource is string && data.agentSource.size() >= 1 && data.agentSource.size() <= 80
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAgentRun(data, runId) {
+      return data.keys().hasAll(['runId', 'agentType', 'status', 'triggeredByEmail', 'summary', 'discoveredCount', 'createdAt'])
+        && data.keys().hasOnly(['runId', 'agentType', 'status', 'triggeredByEmail', 'summary', 'discoveredCount', 'createdAt'])
+        && isValidId(data.runId)
+        && data.runId == runId
+        && data.agentType in ['launch_discovery', 'price_watchdog', 'review_consensus', 'benchmark_guard']
+        && data.status in ['completed', 'failed']
+        && data.triggeredByEmail is string && data.triggeredByEmail.size() >= 3 && data.triggeredByEmail.size() <= 200
+        && data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 1000
+        && data.discoveredCount is number && data.discoveredCount >= 0
+        && data.createdAt is timestamp;
+    }
+
+    function isValidBenchmarkRun(data, runId) {
+      return data.keys().hasAll(['runId', 'top1Accuracy', 'precisionAt5', 'avgLatencyMs', 'cacheHitRate', 'totalQueries', 'createdAt'])
+        && data.keys().hasOnly(['runId', 'top1Accuracy', 'precisionAt5', 'avgLatencyMs', 'cacheHitRate', 'totalQueries', 'createdAt'])
+        && isValidId(data.runId)
+        && data.runId == runId
+        && data.top1Accuracy is number && data.top1Accuracy >= 0 && data.top1Accuracy <= 100
+        && data.precisionAt5 is number && data.precisionAt5 >= 0 && data.precisionAt5 <= 100
+        && data.avgLatencyMs is number && data.avgLatencyMs >= 0
+        && data.cacheHitRate is number && data.cacheHitRate >= 0 && data.cacheHitRate <= 100
+        && data.totalQueries is number && data.totalQueries >= 1
+        && data.createdAt is timestamp;
+    }
+
+    // --- Collection Rules ---
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'displayName', 'updatedAt']);
+
+      match /garage/{motorcycleId} {
+        allow get: if isValidId(userId) && isValidId(motorcycleId) && isOwner(userId);
+        allow list: if isOwner(userId);
+        allow create: if isValidId(userId)
+          && isValidId(motorcycleId)
+          && isOwner(userId)
+          && isValidGarageEntry(incoming(), userId, motorcycleId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId)
+          && isValidId(motorcycleId)
+          && isOwner(userId)
+          && isValidGarageEntry(incoming(), userId, motorcycleId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().motorcycleId == existing().motorcycleId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['statusTag', 'notes', 'bodyType', 'exShowroomPriceInr', 'updatedAt']);
+        allow delete: if isValidId(userId) && isValidId(motorcycleId) && isOwner(userId);
+      }
+    }
+
+    match /launchDiscoveries/{discoveryId} {
+      allow get: if isValidId(discoveryId) && (isAdmin() || existing().verificationStatus == 'applied');
+      allow list: if isAdmin() || resource.data.verificationStatus == 'applied';
+      allow create: if isValidId(discoveryId)
+        && isAdmin()
+        && isValidLaunchDiscovery(incoming(), discoveryId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(discoveryId)
+        && isAdmin()
+        && isValidLaunchDiscovery(incoming(), discoveryId)
+        && incoming().discoveryId == existing().discoveryId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['verificationStatus', 'exShowroomPriceInr', 'diffSummary', 'updatedAt']);
+      allow delete: if isValidId(discoveryId) && isAdmin();
+    }
+
+    match /agentRuns/{runId} {
+      allow get: if isValidId(runId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(runId)
+        && isAdmin()
+        && isValidAgentRun(incoming(), runId)
+        && incoming().createdAt == request.time;
+    }
+
+    match /benchmarkRuns/{runId} {
+      allow get: if isValidId(runId);
+      allow list: if true;
+      allow create: if isValidId(runId)
+        && isAdmin()
+        && isValidBenchmarkRun(incoming(), runId)
+        && incoming().createdAt == request.time;
+    }
+  }
+}
