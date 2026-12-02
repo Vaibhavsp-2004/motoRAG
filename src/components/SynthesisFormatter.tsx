@@ -29,7 +29,7 @@ export function renderFormattedInline(text: string): React.ReactNode[] {
       parts.push(
         <span
           key={match.index}
-          className="inline-flex items-center justify-center px-1.5 py-0.5 mx-1 text-[11px] font-mono font-bold text-[#E8C864] bg-[#D4AF37]/15 border border-[#D4AF37]/40 rounded align-baseline shadow-sm"
+          className="inline-flex items-center justify-center px-1.5 py-0.5 mx-1 text-[11px] font-mono font-bold text-[#F3D97D] bg-[#D4AF37]/15 border border-[#D4AF37]/40 rounded align-baseline shadow-sm"
           title={`Verified Source Citation [${num}]`}
         >
           [{num}]
@@ -125,7 +125,7 @@ export const SynthesisFormatter: React.FC<SynthesisFormatterProps> = ({ content 
               >
                 <div className="flex items-start gap-3">
                   <div className="shrink-0 mt-0.5">
-                    <span className="w-6 h-6 rounded-md bg-[#D4AF37]/15 border border-[#D4AF37]/35 text-[#E8C864] flex items-center justify-center font-mono font-bold text-xs">
+                    <span className="w-6 h-6 rounded-md bg-[#D4AF37]/15 border border-[#D4AF37]/35 text-[#F3D97D] flex items-center justify-center font-mono font-bold text-xs">
                       {citation || idx + 1}
                     </span>
                   </div>
@@ -135,7 +135,7 @@ export const SynthesisFormatter: React.FC<SynthesisFormatterProps> = ({ content 
                         {title}
                       </h4>
                       {citation && (
-                        <span className="text-[10px] font-mono font-semibold uppercase tracking-wider text-[#E8C864] bg-[#D4AF37]/10 px-2 py-0.5 rounded border border-[#D4AF37]/25">
+                        <span className="text-[10px] font-mono font-semibold uppercase tracking-wider text-[#F3D97D] bg-[#D4AF37]/10 px-2 py-0.5 rounded border border-[#D4AF37]/25">
                           Match #{citation}
                         </span>
                       )}

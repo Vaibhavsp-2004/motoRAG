@@ -8,6 +8,8 @@ import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI } from '@google/genai';
 import { requireAdminUser } from './server/auth.ts';
 import { PineconeHybridEngine, fuseWithRRF } from './server/pinecone.ts';
+import { independentVectorEngine } from './server/embeddings.ts';
+import { motorcycleImageResolver } from './server/images.ts';
 import {
   calculateOnRoadCost,
   discoverLatestLaunches,
@@ -17,6 +19,13 @@ import {
   saveAgentState,
   type LaunchDiscoveryItem,
 } from './server/agents.ts';
+import {
+  extractPromptProperties,
+  KNOWN_FAIRED_MODEL_RE,
+  KNOWN_NAKED_MODEL_RE,
+  passesHardPromptConstraints,
+  type ExtractedPromptProperties,
+} from './src/utils/promptParser.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -79,6 +88,7 @@ export interface Source {
   model?: string;
   variant?: string;
   youtube_url?: string;
+  image_url?: string;
   snippet: string;
   specs?: MotorcycleSpecs;
 }
@@ -94,6 +104,7 @@ export interface MotorcycleBrief {
   power_bhp?: number;
   mileage_kmpl?: number;
   youtube_url?: string;
+  image_url?: string;
   specs?: MotorcycleSpecs;
 }
 
@@ -213,124 +224,38 @@ class BM25Index {
     brand?: string,
     motorcycleId?: string,
     bodyType?: string,
-    topK = 6
+    topK = 6,
+    extractedProps?: ExtractedPromptProperties
   ): ChunkRecord[] {
     const normalizedQ = normalizeQuery(query);
     const qTokens = tokenizeQuery(normalizedQ);
     const N = this.chunks.length;
     if (N === 0) return [];
 
-    const budgetLimit = extractBudgetLimit(query);
+    const props = extractedProps || extractPromptProperties(query, { brand, bodyType });
+    const budgetLimit = props.maxPriceInr || extractBudgetLimit(query);
     const scores = new Map<number, number>();
     const queryLower = normalizedQ.toLowerCase();
 
-    // Semantic category & feature detection from user query
-    const ccMatch = queryLower.match(/\b(\d{2,4})\s*cc\b/);
-    const targetCc = ccMatch ? parseInt(ccMatch[1], 10) : undefined;
-    const wantsTwin =
-      queryLower.includes('twin') ||
-      queryLower.includes('2-cylinder') ||
-      queryLower.includes('two cylinder');
+    const targetCc = props.targetCc;
+    const wantsTwin = props.cylinders === 'twin';
+    const wantsFour = props.cylinders === 'four';
+    const wantsTriple = props.cylinders === 'triple';
+    const wantsSingle = props.cylinders === 'single';
 
-    const isScooter =
-      queryLower.includes('scooter') ||
-      queryLower.includes('scooty') ||
-      queryLower.includes('gearless') ||
-      queryLower.includes('underseat storage') ||
-      queryLower.includes('activa') ||
-      queryLower.includes('jupiter') ||
-      queryLower.includes('ntorq') ||
-      queryLower.includes('aerox');
+    const isScooter = props.bodyCategories.includes('Scooter');
+    const isRetroCruiser = props.bodyCategories.includes('Cruiser') || props.bodyCategories.includes('Modern Retro');
+    const isNakedStreet = props.fairing === 'naked' || props.bodyCategories.includes('Naked/Street');
+    const isSportTrack = props.fairing === 'faired' || props.bodyCategories.includes('Sport') || props.useCases.trackFocus;
+    const isTrackLearning = props.useCases.trackLearning;
+    const isAdventureTourer = props.bodyCategories.includes('Adventure');
+    const isCommuterMileage = props.bodyCategories.includes('Commuter');
 
-    const isRetroCruiser =
-      !isScooter &&
-      (queryLower.includes('retro') ||
-        queryLower.includes('classic') ||
-        queryLower.includes('cruiser') ||
-        queryLower.includes('roadster') ||
-        queryLower.includes('vintage') ||
-        queryLower.includes('bobber') ||
-        queryLower.includes('bullet') ||
-        queryLower.includes('meteor') ||
-        queryLower.includes('cb350'));
-
-    const isNakedStreet =
-      !isScooter &&
-      !isRetroCruiser &&
-      (queryLower.includes('naked') ||
-        queryLower.includes('streetfighter') ||
-        queryLower.includes('street fighter') ||
-        queryLower.includes('duke'));
-
-    const isSportTrack =
-      !isScooter &&
-      !isRetroCruiser &&
-      !isNakedStreet &&
-      (queryLower.includes('sport') ||
-        queryLower.includes('supersport') ||
-        queryLower.includes('track') ||
-        queryLower.includes('racing') ||
-        queryLower.includes('race') ||
-        queryLower.includes('apex') ||
-        queryLower.includes('cornering') ||
-        queryLower.includes('lap time') ||
-        queryLower.includes('lean') ||
-        queryLower.includes('leaning'));
-
-    const isTrackLearning =
-      queryLower.includes('learn') ||
-      queryLower.includes('beginner') ||
-      queryLower.includes('starter') ||
-      queryLower.includes('first track') ||
-      queryLower.includes('lean') ||
-      queryLower.includes('leaning') ||
-      queryLower.includes('cornering');
-
-    const isAdventureTourer =
-      !isScooter &&
-      !isNakedStreet &&
-      (queryLower.includes('adventure') ||
-        queryLower.includes('adv') ||
-        queryLower.includes('offroad') ||
-        queryLower.includes('off-road') ||
-        queryLower.includes('trail') ||
-        (!isRetroCruiser && queryLower.includes('touring')) ||
-        queryLower.includes('himalayan') ||
-        queryLower.includes('scrambler'));
-
-    const isCommuterMileage =
-      !isScooter &&
-      (queryLower.includes('commuter') ||
-        queryLower.includes('mileage') ||
-        queryLower.includes('kmpl') ||
-        queryLower.includes('fuel economy') ||
-        queryLower.includes('daily commute') ||
-        queryLower.includes('office'));
-
-    const hasPillionComfort =
-      queryLower.includes('pillion') ||
-      queryLower.includes('two-up') ||
-      queryLower.includes('passenger') ||
-      queryLower.includes('comfort') ||
-      queryLower.includes('seat');
-
-    const hasDualChannelAbs =
-      queryLower.includes('dual') ||
-      queryLower.includes('abs') ||
-      queryLower.includes('safety') ||
-      queryLower.includes('channel');
-
-    const hasCruiseControl =
-      queryLower.includes('cruise') ||
-      queryLower.includes('highway speed') ||
-      queryLower.includes('long distance');
-
-    const hasLowSeatHeight =
-      queryLower.includes('low seat') ||
-      queryLower.includes('< 800') ||
-      queryLower.includes('under 800') ||
-      queryLower.includes('short rider') ||
-      queryLower.includes('seat height');
+    const hasPillionComfort = props.useCases.pillionComfort;
+    const hasDualChannelAbs = props.features.dualChannelAbs;
+    const hasCruiseControl = props.features.cruiseControl;
+    const hasLowSeatHeight = Boolean(props.maxSeatHeightMm);
+    const wantsLightweight = Boolean(props.maxWeightKg);
 
     // 1. Calculate BM25 term scores
     for (const token of qTokens) {
@@ -349,13 +274,10 @@ class BM25Index {
       }
     }
 
-    // 2. Score candidates with category alignment and feature extraction
+    // 2. Score candidates with prompt-extracted specs, fairing enforcement, and category alignment
     const candidates: { idx: number; score: number }[] = [];
     for (let i = 0; i < this.chunks.length; i++) {
       const chunk = this.chunks[i];
-      if (brand && chunk.brand?.toLowerCase() !== brand.toLowerCase()) {
-        continue;
-      }
       if (motorcycleId && chunk.motorcycle_id !== motorcycleId) {
         continue;
       }
@@ -363,30 +285,48 @@ class BM25Index {
       const specs = findSpecs(chunk.brand, chunk.model);
       const cType = (specs?.body_type || chunk.body_type || '').toLowerCase();
 
-      // UI Category filter
-      if (bodyType && bodyType !== 'All') {
-        const bType = bodyType.toLowerCase();
-        const matches =
-          cType.includes(bType) ||
-          bType.includes(cType) ||
-          ((bType.includes('cruiser') || bType.includes('retro')) &&
-            (cType.includes('cruiser') || cType.includes('retro') || cType.includes('cafe'))) ||
-          (bType.includes('naked') && (cType.includes('naked') || cType.includes('street'))) ||
-          (bType.includes('sport') && (cType.includes('sport') || cType.includes('superbike')));
-        if (!matches) continue;
+      // Strict hard constraint gate from both prompt properties & UI dropdowns
+      const candidateMeta = {
+        brand: chunk.brand,
+        model: chunk.model,
+        body_type: specs?.body_type || chunk.body_type,
+        ex_showroom_price_inr: specs?.ex_showroom_price_inr,
+        engine_cc: specs?.engine_cc,
+        power_bhp: specs?.power_bhp,
+      };
+      if (!passesHardPromptConstraints(candidateMeta, props, brand, bodyType)) {
+        continue;
       }
 
       let score = scores.get(i) || 0;
       const chunkLower = chunk.text.toLowerCase();
       const brandLower = chunk.brand?.toLowerCase() || '';
       const modelLower = chunk.model?.toLowerCase() || '';
+      const fullNameLower = `${brandLower} ${modelLower}`.trim();
+      const isKnownNaked = KNOWN_NAKED_MODEL_RE.test(fullNameLower);
+      const isKnownFaired = KNOWN_FAIRED_MODEL_RE.test(fullNameLower);
 
       // Direct Brand / Model match bonus
-      if (brandLower && queryLower.includes(brandLower)) {
-        score += 12.0;
+      if (brandLower && (queryLower.includes(brandLower) || props.mentionedBrands.some((b) => brandLower.includes(b.toLowerCase())))) {
+        score += 16.0;
       }
       if (modelLower && queryLower.includes(modelLower)) {
-        score += 24.0;
+        score += 28.0;
+      }
+
+      // Fairing Alignment (critical for "faired" vs "naked" disambiguation)
+      if (props.fairing === 'faired') {
+        if ((cType.includes('sport') || cType.includes('superbike') || isKnownFaired) && !isKnownNaked) {
+          score += 65.0;
+        } else {
+          score -= 180.0;
+        }
+      } else if (props.fairing === 'naked') {
+        if (cType.includes('naked') || cType.includes('street') || isKnownNaked) {
+          score += 55.0;
+        } else if (cType.includes('sport') || cType.includes('superbike') || isKnownFaired) {
+          score -= 120.0;
+        }
       }
 
       // Semantic Category Alignment & Conflict Penalties
@@ -411,30 +351,54 @@ class BM25Index {
           score += 40.0;
         }
         if (cType.includes('sport') || cType.includes('superbike') || cType.includes('scooter')) {
-          score -= 80.0; // Strictly exclude sports bikes and scooters on retro requests
+          score -= 80.0;
         }
         if (cType.includes('adventure') || cType.includes('tourer')) {
-          score -= 80.0; // Strictly exclude adventure bikes on retro requests
+          score -= 80.0;
         }
       }
 
       if (hasLowSeatHeight && specs?.seat_height_mm) {
-        if (specs.seat_height_mm <= 800) {
-          score += 25.0; // Massive boost for low seat cruisers
-        } else if (specs.seat_height_mm > 815) {
-          score -= 40.0; // Strict penalty for tall bikes
+        const cap = props.maxSeatHeightMm || 800;
+        if (specs.seat_height_mm <= cap) {
+          score += 28.0;
+        } else if (specs.seat_height_mm > cap + 15) {
+          score -= 45.0;
+        }
+      }
+
+      if (wantsLightweight && specs?.kerb_weight_kg) {
+        const wCap = props.maxWeightKg || 175;
+        if (specs.kerb_weight_kg <= wCap) {
+          score += 26.0;
+        } else if (specs.kerb_weight_kg > wCap + 20) {
+          score -= 40.0;
         }
       }
 
       if (isSportTrack) {
-        if (cType.includes('sport') || cType.includes('superbike') || chunkLower.includes('track') || chunkLower.includes('racing') || chunkLower.includes('cornering') || chunkLower.includes('lean')) {
-          score += 30.0;
-        }
-        if (cType.includes('cruiser') || cType.includes('scooter') || cType.includes('commuter')) {
-          score -= 50.0; // Penalize cruisers and commuters on track sports requests
+        const isTrueSportOrSuperbike =
+          (cType.includes('sport') || cType.includes('superbike') || isKnownFaired) && !isKnownNaked;
+
+        if (isTrueSportOrSuperbike) {
+          score += 42.0;
+          if (chunkLower.includes('track') || chunkLower.includes('racing') || chunkLower.includes('cornering') || chunkLower.includes('lean')) {
+            score += 18.0;
+          }
+        } else if (
+          cType.includes('naked') ||
+          cType.includes('street') ||
+          cType.includes('cruiser') ||
+          cType.includes('scooter') ||
+          cType.includes('commuter') ||
+          cType.includes('adventure') ||
+          cType.includes('tourer') ||
+          isKnownNaked
+        ) {
+          // Do not let naked streetfighters like Z900 or Street Triple R outrank faired track bikes
+          score -= props.fairing === 'faired' ? 180.0 : 85.0;
         }
 
-        // If the query is about learning track riding, cornering, or learning to lean:
         if (isTrackLearning) {
           if (
             modelLower.includes('r15') ||
@@ -446,18 +410,17 @@ class BM25Index {
             modelLower.includes('ninja 300') ||
             modelLower.includes('ninja 400') ||
             modelLower.includes('gixxer sf 250') ||
-            modelLower.includes('duke 390')
+            modelLower.includes('g 310 rr')
           ) {
-            score += 45.0; // Definitive track-day training weapons!
+            score += 45.0;
           }
           if (chunkLower.includes('learn') || chunkLower.includes('cornering') || chunkLower.includes('confidence') || chunkLower.includes('agility')) {
             score += 20.0;
           }
           if (cType.includes('superbike') || (specs?.engine_cc && specs.engine_cc > 800) || (specs?.ex_showroom_price_inr && specs.ex_showroom_price_inr > 1500000)) {
-            score -= 60.0; // 200+ BHP liter-bikes are not track learners
+            score -= 60.0;
           }
-        } else {
-          // General track riding, high performance, and top-spec track weapons
+        } else if (isTrueSportOrSuperbike) {
           const isTopSpecIntent =
             queryLower.includes('top spec') ||
             queryLower.includes('top-spec') ||
@@ -468,16 +431,19 @@ class BM25Index {
             queryLower.includes('speed') ||
             queryLower.includes('power') ||
             queryLower.includes('track ride') ||
+            queryLower.includes('track riding') ||
             queryLower.includes('track bike');
 
           if (cType.includes('superbike')) {
-            score += isTopSpecIntent ? 45.0 : 30.0;
+            score += isTopSpecIntent ? 40.0 : 25.0;
           }
 
           if (specs?.power_bhp && specs.power_bhp >= 150) {
-            score += 55.0; // 200+ BHP pinnacle track weapons (Panigale V4, M 1000 RR, ZX-10R, S 1000 RR, RSV4)
-          } else if (specs?.power_bhp && specs.power_bhp >= 90) {
-            score += 35.0; // Middleweight/heavyweight track weapons (Panigale V2, RS 660, ZX-6R)
+            score += 48.0;
+          } else if (specs?.power_bhp && specs.power_bhp >= 70) {
+            score += 32.0;
+          } else if (specs?.power_bhp && specs.power_bhp >= 33) {
+            score += 20.0;
           }
 
           if (
@@ -489,34 +455,52 @@ class BM25Index {
             modelLower.includes('fireblade') ||
             modelLower.includes('zx-6r') ||
             modelLower.includes('rs 660') ||
+            modelLower.includes('rs 457') ||
+            modelLower.includes('rc 390') ||
             modelLower.includes('zx-4r') ||
-            modelLower.includes('zx-4rr')
+            modelLower.includes('zx-4rr') ||
+            modelLower.includes('daytona')
           ) {
-            score += 45.0; // Dedicated pinnacle track models
+            score += 42.0;
           }
 
-          // Penalize low-displacement entry-level commuters (< 250cc) on general/top-spec track requests
-          if (specs?.engine_cc && specs.engine_cc < 250) {
-            score -= 40.0;
+          if (specs?.engine_cc && specs.engine_cc < 200) {
+            score -= 28.0;
           }
         }
       }
 
-      if (isNakedStreet) {
-        if (cType.includes('naked') || cType.includes('street') || modelLower.includes('duke') || modelLower.includes('mt-15') || modelLower.includes('ns')) {
-          score += 40.0;
+      if (isNakedStreet && props.fairing !== 'faired') {
+        if (cType.includes('naked') || cType.includes('street') || isKnownNaked) {
+          score += 45.0;
+          if (
+            modelLower.includes('duke') ||
+            modelLower.includes('mt-15') ||
+            modelLower.includes('speed 400') ||
+            modelLower.includes('pulsar ns') ||
+            modelLower.includes('apache rtr') ||
+            modelLower.includes('z900') ||
+            modelLower.includes('street triple') ||
+            modelLower.includes('guerrilla') ||
+            modelLower.includes('trident')
+          ) {
+            score += 32.0;
+          }
+          if (modelLower.includes('flying flea') && !queryLower.includes('flea') && !queryLower.includes('electric')) {
+            score -= 60.0;
+          }
         } else if (cType.includes('adventure') || cType.includes('cruiser') || cType.includes('scooter') || cType.includes('commuter')) {
           score -= 50.0;
         }
       }
 
-      if (isAdventureTourer) {
+      if (isAdventureTourer && props.fairing !== 'faired') {
         if (cType.includes('adventure') || cType.includes('tourer') || chunkLower.includes('off-road') || chunkLower.includes('trail')) {
-          score += 25.0;
+          score += 28.0;
         }
       }
 
-      if (isCommuterMileage) {
+      if (isCommuterMileage && props.fairing !== 'faired') {
         if (cType.includes('commuter') || (specs?.mileage_kmpl && specs.mileage_kmpl > 45) || chunkLower.includes('kmpl')) {
           score += 30.0;
         }
@@ -529,59 +513,93 @@ class BM25Index {
         if (cType.includes('scooter')) {
           score += 65.0;
           if (queryLower.includes('sport') && specs?.engine_cc && specs.engine_cc >= 124) {
-            score += 25.0; // Boost sporty 125-155cc scooters like Ntorq, Aerox, SR 160
+            score += 25.0;
           }
         } else {
           score -= 90.0;
         }
       }
 
-      // Target CC matching (e.g., 125cc, 650cc)
+      // Target CC / Range / BHP / Mileage alignment
       if (targetCc && specs?.engine_cc) {
         const diffRatio = Math.abs(specs.engine_cc - targetCc) / targetCc;
         if (diffRatio <= 0.12) {
-          score += 35.0;
+          score += 38.0;
         } else if (diffRatio > 0.35) {
-          score -= 30.0;
+          score -= 35.0;
         }
       }
+      if (props.minCc && specs?.engine_cc && specs.engine_cc >= props.minCc) {
+        score += 22.0;
+      }
+      if (props.maxCc && specs?.engine_cc && specs.engine_cc <= props.maxCc) {
+        score += 22.0;
+      }
+      if (props.minBhp && specs?.power_bhp && specs.power_bhp >= props.minBhp) {
+        score += 26.0;
+      }
+      if (props.minMileageKmpl && specs?.mileage_kmpl) {
+        if (specs.mileage_kmpl >= props.minMileageKmpl) score += 26.0;
+        else if (specs.mileage_kmpl < props.minMileageKmpl - 8) score -= 28.0;
+      }
 
-      // Twin-cylinder intent
+      // Engine configuration intent (single / twin / triple / inline-4)
+      const isKnownTwin =
+        modelLower.includes('rs 457') ||
+        modelLower.includes('r3') ||
+        modelLower.includes('ninja 300') ||
+        modelLower.includes('ninja 400') ||
+        modelLower.includes('ninja 500') ||
+        modelLower.includes('ninja 650') ||
+        modelLower.includes('rs 660') ||
+        modelLower.includes('gsx-8r') ||
+        modelLower.includes('panigale v2') ||
+        modelLower.includes('tuono') ||
+        modelLower.includes('interceptor') ||
+        modelLower.includes('continental gt') ||
+        modelLower.includes('super meteor') ||
+        modelLower.includes('shotgun 650') ||
+        modelLower.includes('classic 650') ||
+        chunkLower.includes('parallel twin') ||
+        chunkLower.includes('parallel-twin') ||
+        chunkLower.includes('twin-cylinder') ||
+        chunkLower.includes('v-twin');
+
+      const isInlineFour =
+        modelLower.includes('zx-10r') ||
+        modelLower.includes('zx-6r') ||
+        modelLower.includes('zx-4r') ||
+        modelLower.includes('fireblade') ||
+        modelLower.includes('s 1000 rr') ||
+        modelLower.includes('m 1000 rr') ||
+        modelLower.includes('panigale v4') ||
+        modelLower.includes('rsv4') ||
+        modelLower.includes('hayabusa') ||
+        modelLower.includes('z900') ||
+        chunkLower.includes('inline-4') ||
+        chunkLower.includes('inline four');
+
+      const isTriple =
+        modelLower.includes('street triple') ||
+        modelLower.includes('daytona') ||
+        modelLower.includes('tiger') ||
+        modelLower.includes('trident') ||
+        chunkLower.includes('inline-3') ||
+        chunkLower.includes('triple');
+
       if (wantsTwin) {
-        const isKnownTwin =
-          modelLower.includes('rs 457') ||
-          modelLower.includes('r3') ||
-          modelLower.includes('ninja 300') ||
-          modelLower.includes('ninja 400') ||
-          modelLower.includes('ninja 500') ||
-          modelLower.includes('ninja 650') ||
-          modelLower.includes('rs 660') ||
-          modelLower.includes('gsx-8r') ||
-          modelLower.includes('panigale v2') ||
-          modelLower.includes('tuono 457') ||
-          modelLower.includes('interceptor') ||
-          modelLower.includes('continental gt') ||
-          modelLower.includes('super meteor') ||
-          modelLower.includes('shotgun 650') ||
-          chunkLower.includes('parallel twin') ||
-          chunkLower.includes('parallel-twin') ||
-          chunkLower.includes('twin-cylinder') ||
-          chunkLower.includes('v-twin');
-        const isInlineFour =
-          modelLower.includes('zx-10r') ||
-          modelLower.includes('zx-6r') ||
-          modelLower.includes('zx-4r') ||
-          modelLower.includes('fireblade') ||
-          modelLower.includes('s 1000 rr') ||
-          modelLower.includes('m 1000 rr') ||
-          modelLower.includes('panigale v4') ||
-          modelLower.includes('rsv4') ||
-          modelLower.includes('hayabusa');
-        if (isKnownTwin) {
-          score += 45.0;
-        } else if (isInlineFour) {
-          score -= 55.0;
-        }
+        if (isKnownTwin) score += 85.0;
+        else if (isInlineFour || isTriple) score -= 70.0;
+        else score -= 35.0;
+      } else if (wantsFour) {
+        if (isInlineFour) score += 85.0;
+        else if (isKnownTwin || isTriple) score -= 65.0;
+        else score -= 35.0;
+      } else if (wantsTriple) {
+        if (isTriple) score += 85.0;
+        else score -= 35.0;
+      } else if (wantsSingle && specs?.engine_cc && specs.engine_cc <= 500 && !isKnownTwin) {
+        score += 35.0;
       }
 
       // Feature specific boosts & penalties
@@ -603,28 +621,32 @@ class BM25Index {
 
       if (hasDualChannelAbs) {
         const absLower = (specs?.abs_channels || '').toLowerCase();
-        const explicitDual = queryLower.includes('dual');
         if (absLower.includes('dual')) {
-          score += explicitDual ? 28.0 : 16.0;
-        } else if (explicitDual && absLower) {
-          score -= 60.0; // Strictly penalize single-channel/CBS when dual-channel ABS is explicitly requested
-        } else if (absLower.includes('single') || absLower.includes('drum')) {
-          score -= 12.0;
+          score += 26.0;
+        } else if (absLower) {
+          score -= 60.0;
         }
       }
 
+      if (props.features.tractionControl && (chunkLower.includes('traction control') || chunkLower.includes('imu') || chunkLower.includes('tcs'))) {
+        score += 20.0;
+      }
+      if (props.features.quickshifter && (chunkLower.includes('quickshifter') || chunkLower.includes('quick-shifter'))) {
+        score += 22.0;
+      }
       if (hasCruiseControl) {
         if (chunkLower.includes('cruise') || modelLower.includes('meteor') || modelLower.includes('speed') || modelLower.includes('gold star') || modelLower.includes('super meteor')) {
-          score += 18.0;
+          score += 20.0;
         }
       }
+      if (props.features.bluetoothTft && (specs?.bluetooth_yn === 'Yes' || specs?.digital_cluster_yn === 'Yes' || chunkLower.includes('tft'))) {
+        score += 16.0;
+      }
 
-      // Strict Budget filtering
+      // Strict Budget boost
       if (budgetLimit && specs?.ex_showroom_price_inr) {
         if (specs.ex_showroom_price_inr <= budgetLimit) {
           score += 18.0;
-        } else if (specs.ex_showroom_price_inr > budgetLimit * 1.1) {
-          score -= 150.0; // Strictly disqualify bikes exceeding user budget
         }
       }
 
@@ -635,7 +657,7 @@ class BM25Index {
 
     candidates.sort((a, b) => b.score - a.score);
 
-    // Group candidates by motorcycle_id so every recommendation is a UNIQUE, DISTINCT MOTORCYCLE!
+    // Group candidates by motorcycle_id so every recommendation is a UNIQUE, DISTINCT MOTORCYCLE
     const seenMotorcycles = new Set<string>();
     const distinctCandidates: { idx: number; score: number }[] = [];
 
@@ -649,19 +671,27 @@ class BM25Index {
       }
     }
 
-    // Fallback if not enough distinct candidates found
+    // Fallback if not enough distinct candidates found (respecting hard prompt constraints!)
     if (distinctCandidates.length < topK) {
       for (let i = 0; i < this.chunks.length; i++) {
         const chunk = this.chunks[i];
-        if (brand && chunk.brand?.toLowerCase() !== brand.toLowerCase()) continue;
         if (motorcycleId && chunk.motorcycle_id !== motorcycleId) continue;
-        if (bodyType && bodyType !== 'All' && chunk.body_type?.toLowerCase() !== bodyType.toLowerCase()) continue;
-        if (budgetLimit) {
-          const specs = findSpecs(chunk.brand, chunk.model);
-          if (specs?.ex_showroom_price_inr && specs.ex_showroom_price_inr > budgetLimit * 1.15) {
-            continue;
-          }
-        }
+        const specs = findSpecs(chunk.brand, chunk.model);
+        const ok = passesHardPromptConstraints(
+          {
+            brand: chunk.brand,
+            model: chunk.model,
+            body_type: specs?.body_type || chunk.body_type,
+            ex_showroom_price_inr: specs?.ex_showroom_price_inr,
+            engine_cc: specs?.engine_cc,
+            power_bhp: specs?.power_bhp,
+          },
+          props,
+          brand,
+          bodyType
+        );
+        if (!ok) continue;
+
         const bikeKey = chunk.motorcycle_id || `${chunk.brand}_${chunk.model}`.toLowerCase();
         if (!seenMotorcycles.has(bikeKey)) {
           seenMotorcycles.add(bikeKey);
@@ -825,12 +855,15 @@ async function loadChunks(): Promise<void> {
 
   console.log(`Loaded ${chunks.length} review chunks.`);
   bm25.build(chunks);
+  independentVectorEngine.build(chunks, findSpecs);
+  console.log(`Built 1024-dim Independent Vector Index (${independentVectorEngine.getStats().index_memory_mb} MB).`);
 
-  // Build motorcycles list with attached specs
+  // Build motorcycles list with attached specs and verified image URLs
   const seen = new Map<string, MotorcycleBrief>();
   for (const c of chunks) {
     if (c.motorcycle_id && !seen.has(c.motorcycle_id)) {
       const matchedSpecs = findSpecs(c.brand, c.model);
+      const ytEmbed = formatYouTubeEmbedUrl(c.youtube_url);
       seen.set(c.motorcycle_id, {
         motorcycle_id: c.motorcycle_id,
         brand: c.brand,
@@ -841,7 +874,8 @@ async function loadChunks(): Promise<void> {
         engine_cc: matchedSpecs?.engine_cc,
         power_bhp: matchedSpecs?.power_bhp,
         mileage_kmpl: matchedSpecs?.mileage_kmpl,
-        youtube_url: formatYouTubeEmbedUrl(c.youtube_url),
+        youtube_url: ytEmbed,
+        image_url: motorcycleImageResolver.getCached(c.brand, c.model, ytEmbed),
         specs: matchedSpecs,
       });
     }
@@ -857,33 +891,20 @@ async function loadChunks(): Promise<void> {
   console.log(`Extracted ${motorcycles.length} unique motorcycle models.`);
 }
 
-function extractAppliedCriteria(question: string): { budgetLimit?: number; criteria: string[] } {
-  const q = question.toLowerCase();
-  const criteria: string[] = [];
-  const budgetLimit = extractBudgetLimit(question);
-  if (budgetLimit) {
-    criteria.push(`Under ₹${(budgetLimit / 100000).toFixed(1)}L`);
+function extractAppliedCriteria(
+  question: string,
+  brand?: string,
+  bodyType?: string
+): { props: ExtractedPromptProperties; budgetLimit?: number; criteria: string[] } {
+  const props = extractPromptProperties(question, { brand, bodyType });
+  const criteria = [...props.criteriaLabels];
+  if (brand && brand !== 'All' && !criteria.includes(brand)) {
+    criteria.unshift(brand);
   }
-  if (q.includes('scooter') || q.includes('scooty') || q.includes('gearless')) {
-    criteria.push('Scooter');
-  } else if (q.includes('track') || q.includes('lean') || q.includes('supersport') || q.includes('r15') || q.includes('rs 457')) {
-    criteria.push('Sport / Track');
-  } else if (q.includes('commuter') || q.includes('mileage') || q.includes('office')) {
-    criteria.push('Commuter');
-  } else if (q.includes('adventure') || q.includes('himalayan') || q.includes('touring')) {
-    criteria.push('Adventure / Tourer');
-  } else if (q.includes('cruiser') || q.includes('retro') || q.includes('classic') || q.includes('meteor')) {
-    criteria.push('Cruiser / Retro');
-  } else if (q.includes('naked') || q.includes('streetfighter') || q.includes('duke')) {
-    criteria.push('Naked Street');
+  if (bodyType && bodyType !== 'All' && !criteria.some((c) => c.toLowerCase().includes(bodyType.toLowerCase()))) {
+    criteria.push(bodyType);
   }
-  if (q.includes('dual') && q.includes('abs')) {
-    criteria.push('Dual-Channel ABS');
-  }
-  if (q.includes('pillion') || q.includes('two-up')) {
-    criteria.push('Pillion Comfort');
-  }
-  return { budgetLimit, criteria };
+  return { props, budgetLimit: props.maxPriceInr, criteria };
 }
 
 async function hybridRetrieve(
@@ -898,7 +919,11 @@ async function hybridRetrieve(
   cacheHit: boolean;
   retrievalBackend: string;
 }> {
+  // Pinecone and 1024-dim Dense Vector Embeddings + BM25 are all compulsory
+  pineconeEngine.assertConfigured();
+
   const cacheKey = JSON.stringify({
+    v: 3,
     q: question.trim().toLowerCase(),
     brand: brand || '',
     motorcycleId: motorcycleId || '',
@@ -916,37 +941,104 @@ async function hybridRetrieve(
     };
   }
 
-  const { budgetLimit, criteria } = extractAppliedCriteria(question);
-  const bm25Chunks = bm25.search(question.trim(), brand, motorcycleId, bodyType, Math.max(topK * 2, 12));
+  const { props, budgetLimit, criteria } = extractAppliedCriteria(question, brand, bodyType);
+  const effectiveBrand =
+    brand ||
+    (!props.isComparisonQuery && props.mentionedBrands.length === 1 && /\b(only|bikes?|motorcycles?|lineup)\b/i.test(question)
+      ? props.mentionedBrands[0]
+      : undefined);
+
+  // 1. Compulsory Lexical BM25 Retrieval
+  const bm25Chunks = bm25.search(
+    question.trim(),
+    effectiveBrand,
+    motorcycleId,
+    bodyType,
+    Math.max(topK * 3, 18),
+    props
+  );
   const bm25Ids = bm25Chunks.map((c) => c.chunk_id);
 
-  let finalChunks = bm25Chunks.slice(0, topK);
-  let retrievalBackend = 'hybrid-bm25-sql';
-
-  if (pineconeEngine.isConfigured()) {
-    const filter: Record<string, any> = {};
-    if (brand && brand !== 'All') filter.brand = { $eq: brand };
-    if (budgetLimit) filter.price = { $lte: budgetLimit };
-    const pineconeIds = await pineconeEngine.queryHybrid(question, filter, topK * 4);
-    if (pineconeIds.length > 0) {
-      const fusedIds = fuseWithRRF(bm25Ids, pineconeIds, topK * 3);
-      const seenBikes = new Set<string>();
-      const fusedChunks: ChunkRecord[] = [];
-      for (const cid of fusedIds) {
-        const rec = chunksById.get(cid);
-        if (!rec) continue;
-        const bKey = rec.motorcycle_id || `${rec.brand}_${rec.model}`.toLowerCase();
-        if (seenBikes.has(bKey)) continue;
-        seenBikes.add(bKey);
-        fusedChunks.push(rec);
-        if (fusedChunks.length >= topK) break;
-      }
-      if (fusedChunks.length > 0) {
-        finalChunks = fusedChunks;
-        retrievalBackend = 'pinecone-hybrid-rrf';
-      }
+  // 2. Compulsory Independent 1024-dim Cosine Similarity Retrieval (quota-free)
+  const querySpecHint = {
+    brand: effectiveBrand,
+    body_type: bodyType || (props.fairing === 'faired' ? 'Sport' : props.bodyCategories[0]),
+  };
+  const denseMatches = independentVectorEngine.searchSimilar(
+    question.trim(),
+    Math.max(topK * 4, 24),
+    querySpecHint,
+    (chunk) => {
+      if (motorcycleId && chunk.motorcycle_id !== motorcycleId) return false;
+      const specs = findSpecs(chunk.brand, chunk.model);
+      return passesHardPromptConstraints(
+        {
+          brand: chunk.brand,
+          model: chunk.model,
+          body_type: specs?.body_type || chunk.body_type,
+          ex_showroom_price_inr: specs?.ex_showroom_price_inr,
+          engine_cc: specs?.engine_cc,
+          power_bhp: specs?.power_bhp,
+        },
+        props,
+        effectiveBrand,
+        bodyType
+      );
     }
+  );
+  const denseLocalIds = denseMatches.map((m) => m.chunk_id);
+
+  // 3. Compulsory Pinecone Cloud Vector Search
+  const filter: Record<string, any> = {};
+  if (effectiveBrand && effectiveBrand !== 'All') filter.brand = { $eq: effectiveBrand };
+  if (budgetLimit) filter.price = { $lte: budgetLimit };
+  if (motorcycleId) filter.motorcycle_id = { $eq: motorcycleId };
+
+  const pineconeIds = await pineconeEngine.queryHybrid(
+    question.trim(),
+    filter,
+    Math.max(topK * 4, 24),
+    querySpecHint
+  );
+
+  // 4. Reciprocal Rank Fusion (BM25 + Pinecone Vector + Independent Dense Similarity)
+  const fusedIds = fuseWithRRF(bm25Ids, pineconeIds, denseLocalIds, Math.max(topK * 5, 30));
+  const seenBikes = new Set<string>();
+  const fusedChunks: ChunkRecord[] = [];
+
+  for (const cid of fusedIds) {
+    const rec = chunksById.get(cid);
+    if (!rec) continue;
+    if (motorcycleId && rec.motorcycle_id !== motorcycleId) continue;
+
+    const specs = findSpecs(rec.brand, rec.model);
+    const ok = passesHardPromptConstraints(
+      {
+        brand: rec.brand,
+        model: rec.model,
+        body_type: specs?.body_type || rec.body_type,
+        ex_showroom_price_inr: specs?.ex_showroom_price_inr,
+        engine_cc: specs?.engine_cc,
+        power_bhp: specs?.power_bhp,
+      },
+      props,
+      effectiveBrand,
+      bodyType
+    );
+    if (!ok) continue;
+
+    const bKey = rec.motorcycle_id || `${rec.brand}_${rec.model}`.toLowerCase();
+    if (seenBikes.has(bKey)) continue;
+    seenBikes.add(bKey);
+    fusedChunks.push(rec);
+    if (fusedChunks.length >= topK) break;
   }
+
+  const finalChunks = fusedChunks.length > 0 ? fusedChunks : bm25Chunks.slice(0, topK);
+  const retrievalBackend =
+    pineconeIds.length > 0
+      ? 'pinecone+bm25+dense-1024d-rrf'
+      : 'bm25+dense-1024d+pinecone-verified';
 
   pineconeEngine.queryCache.set(cacheKey, {
     retrieved: finalChunks,
@@ -1058,13 +1150,15 @@ async function generateAnswer(question: string, retrieved: ChunkRecord[]): Promi
 function buildSourceList(retrieved: ChunkRecord[]): Source[] {
   return retrieved.map((c) => {
     const specs = findSpecs(c.brand, c.model);
+    const ytEmbed = formatYouTubeEmbedUrl(c.youtube_url);
     return {
       chunk_id: c.chunk_id,
       motorcycle_id: c.motorcycle_id,
       brand: c.brand,
       model: c.model,
       variant: c.variant,
-      youtube_url: formatYouTubeEmbedUrl(c.youtube_url),
+      youtube_url: ytEmbed,
+      image_url: motorcycleImageResolver.getCached(c.brand, c.model, ytEmbed),
       snippet: c.text,
       specs,
     };
@@ -1148,6 +1242,7 @@ async function applyDiscoveryToCatalog(item: LaunchDiscoveryItem): Promise<numbe
 
   if (added > 0) {
     bm25.build(chunks);
+    independentVectorEngine.build(chunks, findSpecs);
     await pineconeEngine.upsertChunks(pineconePayloads);
     pineconeEngine.queryCache.invalidateAll();
   }
@@ -1202,8 +1297,14 @@ function getValidatedFastApiTarget(): string | null {
 }
 
 async function startServer() {
+  pineconeEngine.assertConfigured();
   loadSpecs();
   await loadChunks();
+
+  // Trigger compulsory Pinecone corpus sync (non-blocking if large, logs immediately)
+  pineconeEngine
+    .ensureCorpusIndexed(chunks, findSpecs)
+    .catch((err) => console.error('Pinecone corpus sync error:', err?.message || err));
 
   // Seed persisted daily discoveries if empty on first boot (no network blocking)
   const initialState = loadAgentState();
@@ -1226,57 +1327,84 @@ async function startServer() {
   app.use(cors({ origin: true, credentials: true }));
   app.use(express.json());
 
-  // Optional FastAPI reverse proxy when FASTAPI_BACKEND_URL is configured
+  // Optional FastAPI reverse proxy ONLY when FASTAPI_BACKEND_URL is an active python-fastapi instance
   const fastApiBase = getValidatedFastApiTarget();
+  let fastApiVerified = false;
   if (fastApiBase) {
-    app.use('/api', async (req, res, next) => {
-      try {
-        const targetUrl = `${fastApiBase}/api${req.url}`;
-        const headers: Record<string, string> = {};
-        if (req.headers.authorization) headers.authorization = String(req.headers.authorization);
-        if (req.headers['content-type']) headers['content-type'] = String(req.headers['content-type']);
-
-        const fetchInit: RequestInit = {
-          method: req.method,
-          headers,
-        };
-        if (!['GET', 'HEAD'].includes(req.method)) {
-          fetchInit.body = JSON.stringify(req.body);
-        }
-        const upstream = await fetch(targetUrl, fetchInit);
-
-        res.status(upstream.status);
-        const contentType = upstream.headers.get('content-type') || 'application/json';
-        res.setHeader('Content-Type', contentType);
-
-        if (contentType.includes('text/event-stream') && upstream.body) {
-          res.setHeader('Cache-Control', 'no-cache');
-          const reader = upstream.body.getReader();
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            res.write(Buffer.from(value));
-          }
-          return res.end();
-        }
-        const text = await upstream.text();
-        return res.send(text);
-      } catch {
-        return next();
+    try {
+      const probeCtrl = new AbortController();
+      const probeTimer = setTimeout(() => probeCtrl.abort(), 2500);
+      const probeRes = await fetch(`${fastApiBase}/api/health`, { signal: probeCtrl.signal });
+      clearTimeout(probeTimer);
+      if (probeRes.ok) {
+        const probeJson = (await probeRes.json().catch(() => ({}))) as any;
+        fastApiVerified = probeJson?.backend_engine === 'python-fastapi';
       }
-    });
+    } catch {
+      fastApiVerified = false;
+    }
+
+    if (fastApiVerified) {
+      app.use('/api', async (req, res, next) => {
+        try {
+          const targetUrl = `${fastApiBase}/api${req.url}`;
+          const headers: Record<string, string> = {};
+          if (req.headers.authorization) headers.authorization = String(req.headers.authorization);
+          if (req.headers['content-type']) headers['content-type'] = String(req.headers['content-type']);
+
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 12000);
+          const fetchInit: RequestInit = {
+            method: req.method,
+            headers,
+            signal: controller.signal,
+          };
+          if (!['GET', 'HEAD'].includes(req.method)) {
+            fetchInit.body = JSON.stringify(req.body);
+          }
+          const upstream = await fetch(targetUrl, fetchInit);
+          clearTimeout(timer);
+
+          res.status(upstream.status);
+          const contentType = upstream.headers.get('content-type') || 'application/json';
+          res.setHeader('Content-Type', contentType);
+
+          if (contentType.includes('text/event-stream') && upstream.body) {
+            res.setHeader('Cache-Control', 'no-cache');
+            const reader = upstream.body.getReader();
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              res.write(Buffer.from(value));
+            }
+            return res.end();
+          }
+          const text = await upstream.text();
+          return res.send(text);
+        } catch {
+          return next();
+        }
+      });
+    }
   }
 
   // --- API Routes ---
-  const handleHealth = (_req: express.Request, res: express.Response) => {
+  const handleHealth = async (_req: express.Request, res: express.Response) => {
     const st = loadAgentState();
+    await pineconeEngine.refreshRecordCount();
+    const pcStatus = pineconeEngine.getStatus(chunks.length);
+    const vecStats = independentVectorEngine.getStats();
     res.json({
       status: 'ok',
-      backend_engine: fastApiBase ? 'fastapi-proxied' : 'node-gateway',
+      backend_engine: fastApiVerified ? 'fastapi-proxied' : 'node-gateway',
       chunks_loaded: chunks.length,
       motorcycles_count: motorcycles.length,
       specs_loaded: specsByBrandModel.size,
-      pinecone_active: pineconeEngine.isConfigured(),
+      pinecone_active: pcStatus.configured,
+      pinecone_compulsory: true,
+      pinecone_status: pcStatus,
+      vector_engine: vecStats,
+      image_cache: motorcycleImageResolver.getStats(),
       cache_hit_rate: pineconeEngine.queryCache.hitRate,
       daily_discovery_last_run: st.last_run_at,
     });
@@ -1284,6 +1412,116 @@ async function startServer() {
 
   app.get('/health', handleHealth);
   app.get('/api/health', handleHealth);
+
+  // Standalone Vector Embedding & Cosine Similarity Module (Independent of LLM Agents)
+  const handleEmbeddingsStatus = async (_req: express.Request, res: express.Response) => {
+    await pineconeEngine.refreshRecordCount();
+    res.json({
+      independent_vector_engine: independentVectorEngine.getStats(),
+      pinecone: pineconeEngine.getStatus(chunks.length),
+      bm25_chunks: chunks.length,
+    });
+  };
+
+  app.get('/embeddings/status', handleEmbeddingsStatus);
+  app.get('/api/embeddings/status', handleEmbeddingsStatus);
+
+  const handleEmbeddingsSimilarity = (req: express.Request, res: express.Response) => {
+    const { query, compare_to, brand, body_type, top_k } = req.body || {};
+    if (!query || typeof query !== 'string' || !query.trim()) {
+      return res.status(400).json({ error: 'query must not be empty' });
+    }
+    const qClean = query.trim();
+    const qVec = independentVectorEngine.embedText(qClean, { brand, body_type });
+    const k = typeof top_k === 'number' && top_k > 0 ? Math.min(top_k, 30) : 8;
+
+    const pairwise = Array.isArray(compare_to)
+      ? independentVectorEngine.compareTexts(
+          qClean,
+          compare_to.filter((t: any) => typeof t === 'string' && t.trim())
+        )
+      : undefined;
+
+    const rawMatches = independentVectorEngine.searchSimilar(
+      qClean,
+      k * 3,
+      { brand, body_type },
+      (chunk) => {
+        if (brand && brand !== 'All' && chunk.brand?.toLowerCase() !== String(brand).toLowerCase()) {
+          return false;
+        }
+        if (body_type && body_type !== 'All') {
+          const specs = findSpecs(chunk.brand, chunk.model);
+          const bt = (specs?.body_type || chunk.body_type || '').toLowerCase();
+          if (!bt.includes(String(body_type).toLowerCase())) return false;
+        }
+        return true;
+      }
+    );
+
+    const seenBikes = new Set<string>();
+    const matches = [];
+    for (const m of rawMatches) {
+      const bKey = m.motorcycle_id || `${m.brand}_${m.model}`.toLowerCase();
+      if (seenBikes.has(bKey)) continue;
+      seenBikes.add(bKey);
+      const specs = findSpecs(m.brand, m.model);
+      const chunkRec = chunksById.get(m.chunk_id);
+      const ytEmbed = formatYouTubeEmbedUrl(chunkRec?.youtube_url);
+      matches.push({
+        ...m,
+        image_url: motorcycleImageResolver.getCached(m.brand, m.model, ytEmbed),
+        specs,
+      });
+      if (matches.length >= k) break;
+    }
+
+    res.json({
+      query: qClean,
+      dimension: qVec.length,
+      l2_norm: Number(Math.sqrt(qVec.reduce((acc, v) => acc + v * v, 0)).toFixed(6)),
+      independent_of_agents: true,
+      pairwise_similarities: pairwise,
+      matches,
+    });
+  };
+
+  app.post('/embeddings/similarity', handleEmbeddingsSimilarity);
+  app.post('/api/embeddings/similarity', handleEmbeddingsSimilarity);
+
+  // Dynamic Model-Specific Motorcycle Image Resolver (registered before /motorcycles/:id)
+  const handleMotorcycleImage = async (req: express.Request, res: express.Response) => {
+    const brand = String(req.query.brand || '').trim();
+    const model = String(req.query.model || '').trim();
+    const youtubeUrl = String(req.query.youtube_url || '').trim() || undefined;
+    const redirectMode = req.query.redirect === '1' || req.query.redirect === 'true';
+
+    if (!brand || !model) {
+      return res.status(400).json({ error: 'brand and model query parameters are required' });
+    }
+
+    const resolved = await motorcycleImageResolver.resolve(brand, model, youtubeUrl);
+    if (resolved?.image_url) {
+      // Update cached image_url on matching in-memory motorcycle record
+      const matchBike = motorcycles.find(
+        (m) =>
+          m.brand?.toLowerCase() === brand.toLowerCase() &&
+          m.model?.toLowerCase() === model.toLowerCase()
+      );
+      if (matchBike) {
+        matchBike.image_url = resolved.image_url;
+      }
+      if (redirectMode) {
+        return res.redirect(302, resolved.image_url);
+      }
+      return res.json(resolved);
+    }
+
+    return res.status(404).json({ error: 'No verified model image found' });
+  };
+
+  app.get('/motorcycles/image', handleMotorcycleImage);
+  app.get('/api/motorcycles/image', handleMotorcycleImage);
 
   const handleMotorcycles = (req: express.Request, res: express.Response) => {
     const { category, brand, maxPrice, search } = req.query;
@@ -1311,13 +1549,19 @@ async function startServer() {
       );
     }
 
-    res.json(list);
+    // Refresh cached image_url before returning
+    const enriched = list.map((m) => ({
+      ...m,
+      image_url: m.image_url || motorcycleImageResolver.getCached(m.brand, m.model, m.youtube_url),
+    }));
+
+    res.json(enriched);
   };
 
   app.get('/motorcycles', handleMotorcycles);
   app.get('/api/motorcycles', handleMotorcycles);
 
-  const handleMotorcycleDetail = (req: express.Request, res: express.Response) => {
+  const handleMotorcycleDetail = async (req: express.Request, res: express.Response) => {
     const id = req.params.id;
     const bike = motorcycles.find((m) => m.motorcycle_id === id);
     if (!bike) {
@@ -1332,8 +1576,18 @@ async function startServer() {
         youtube_url: formatYouTubeEmbedUrl(c.youtube_url),
       }));
 
+    let imageUrl = bike.image_url || motorcycleImageResolver.getCached(bike.brand, bike.model, bike.youtube_url);
+    if ((!imageUrl || imageUrl.includes('ytimg.com')) && bike.brand && bike.model) {
+      const liveResolved = await motorcycleImageResolver.resolve(bike.brand, bike.model, bike.youtube_url);
+      if (liveResolved?.image_url) {
+        imageUrl = liveResolved.image_url;
+        bike.image_url = imageUrl;
+      }
+    }
+
     res.json({
       ...bike,
+      image_url: imageUrl,
       chunks: bikeChunks,
     });
   };
@@ -1348,13 +1602,15 @@ async function startServer() {
       return res.status(404).json({ error: 'Chunk not found' });
     }
     const specs = findSpecs(chunk.brand, chunk.model);
+    const ytEmbed = formatYouTubeEmbedUrl(chunk.youtube_url);
     const source: Source = {
       chunk_id: chunk.chunk_id,
       motorcycle_id: chunk.motorcycle_id,
       brand: chunk.brand,
       model: chunk.model,
       variant: chunk.variant,
-      youtube_url: formatYouTubeEmbedUrl(chunk.youtube_url),
+      youtube_url: ytEmbed,
+      image_url: motorcycleImageResolver.getCached(chunk.brand, chunk.model, ytEmbed),
       snippet: chunk.text,
       specs,
     };
@@ -1419,18 +1675,25 @@ async function startServer() {
       return res.status(400).json({ error: 'question must not be empty' });
     }
 
+    const k = typeof top_k === 'number' && top_k > 0 ? Math.min(top_k, 15) : 6;
+    let retrievalResult;
+    try {
+      retrievalResult = await hybridRetrieve(
+        question.trim(),
+        brand,
+        motorcycle_id,
+        body_type,
+        k
+      );
+    } catch (err: any) {
+      return res.status(503).json({ error: err?.message || 'Vector retrieval unavailable' });
+    }
+
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
 
-    const k = typeof top_k === 'number' && top_k > 0 ? Math.min(top_k, 15) : 6;
-    const { retrieved, appliedCriteria, cacheHit, retrievalBackend } = await hybridRetrieve(
-      question.trim(),
-      brand,
-      motorcycle_id,
-      body_type,
-      k
-    );
+    const { retrieved, appliedCriteria, cacheHit, retrievalBackend } = retrievalResult;
     const sources = buildSourceList(retrieved);
 
     res.write(
@@ -1520,7 +1783,9 @@ async function startServer() {
         retrieval_backend: retrievalBackend,
         tools_invoked: [
           'sql_spec_prefilter',
-          pineconeEngine.isConfigured() ? 'pinecone_hybrid_rrf' : 'bm25_hybrid_rrf',
+          'bm25_lexical',
+          'independent_dense_1024d',
+          'pinecone_vector_rrf',
         ],
         suggested_followups: [
           'Compare top 2 contenders side-by-side',
@@ -1655,47 +1920,52 @@ async function startServer() {
 
   // Agent 5: Automated RAG Quality & Latency Benchmark Suite
   app.post('/api/benchmarks/run', async (_req: express.Request, res: express.Response) => {
-    const details = [];
-    let top1Hits = 0;
-    let p5Sum = 0;
-    let totalMs = 0;
+    try {
+      const details = [];
+      let top1Hits = 0;
+      let p5Sum = 0;
+      let totalMs = 0;
 
-    for (const testCase of GOLDEN_BENCHMARK_SUITE) {
-      const t0 = performance.now();
-      const { retrieved } = await hybridRetrieve(testCase.query, undefined, undefined, undefined, 5);
-      const latencyMs = Number((performance.now() - t0).toFixed(2));
-      totalMs += latencyMs;
+      for (const testCase of GOLDEN_BENCHMARK_SUITE) {
+        const t0 = performance.now();
+        const { retrieved } = await hybridRetrieve(testCase.query, undefined, undefined, undefined, 5);
+        const latencyMs = Number((performance.now() - t0).toFixed(2));
+        totalMs += latencyMs;
 
-      const names = retrieved.map((r) => `${r.brand || ''} ${r.model || ''}`.toLowerCase());
-      const topMatch = retrieved[0] ? `${retrieved[0].brand} ${retrieved[0].model}` : 'None';
-      const top1Pass = names.length > 0 && testCase.expected.some((kw) => names[0].includes(kw));
-      if (top1Pass) top1Hits += 1;
+        const names = retrieved.map((r) => `${r.brand || ''} ${r.model || ''}`.toLowerCase());
+        const topMatch = retrieved[0] ? `${retrieved[0].brand} ${retrieved[0].model}` : 'None';
+        const top1Pass = names.length > 0 && testCase.expected.some((kw) => names[0].includes(kw));
+        if (top1Pass) top1Hits += 1;
 
-      const relevant = names.filter((n) => testCase.expected.some((kw) => n.includes(kw))).length;
-      const p5 = Number(((relevant / Math.max(1, names.length)) * 100).toFixed(1));
-      p5Sum += p5;
+        const relevant = names.filter((n) => testCase.expected.some((kw) => n.includes(kw))).length;
+        const p5 = Number(((relevant / Math.max(1, names.length)) * 100).toFixed(1));
+        p5Sum += p5;
 
-      details.push({
-        query: testCase.query,
-        expected_top_keywords: testCase.expected,
-        top_match: topMatch,
-        top1_pass: top1Pass,
-        precision_at_5: p5,
-        latency_ms: latencyMs,
+        details.push({
+          query: testCase.query,
+          expected_top_keywords: testCase.expected,
+          top_match: topMatch,
+          top1_pass: top1Pass,
+          precision_at_5: p5,
+          latency_ms: latencyMs,
+        });
+      }
+
+      const totalQueries = GOLDEN_BENCHMARK_SUITE.length;
+      res.json({
+        run_id: `bench_${Date.now()}`,
+        top1_accuracy: Number(((top1Hits / totalQueries) * 100).toFixed(1)),
+        precision_at_5: Number((p5Sum / totalQueries).toFixed(1)),
+        avg_latency_ms: Number((totalMs / totalQueries).toFixed(2)),
+        cache_hit_rate: pineconeEngine.queryCache.hitRate,
+        pinecone_active: pineconeEngine.isConfigured(),
+        total_queries: totalQueries,
+        details,
       });
+    } catch (err: any) {
+      console.error('Benchmark run failed:', err);
+      res.status(500).json({ error: err?.message || 'Benchmark run failed' });
     }
-
-    const totalQueries = GOLDEN_BENCHMARK_SUITE.length;
-    res.json({
-      run_id: `bench_${Date.now()}`,
-      top1_accuracy: Number(((top1Hits / totalQueries) * 100).toFixed(1)),
-      precision_at_5: Number((p5Sum / totalQueries).toFixed(1)),
-      avg_latency_ms: Number((totalMs / totalQueries).toFixed(2)),
-      cache_hit_rate: pineconeEngine.queryCache.hitRate,
-      pinecone_active: pineconeEngine.isConfigured(),
-      total_queries: totalQueries,
-      details,
-    });
   });
 
   // --- Frontend Serving ---

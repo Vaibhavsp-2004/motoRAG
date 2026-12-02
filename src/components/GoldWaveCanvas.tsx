@@ -6,8 +6,8 @@ interface GoldWaveCanvasProps {
 }
 
 /**
- * Interactive Metallic Gold (#D4AF37) dot-wave field that undulates organically
- * and ripples subtly around the user's pointer at 60fps without capturing clicks.
+ * Interactive 24k Metallic Gold micro-dot wave field that undulates organically
+ * and shimmers with brushed champagne highlights around the user's pointer at 60fps.
  */
 export const GoldWaveCanvas: React.FC<GoldWaveCanvasProps> = ({
   className = '',
@@ -22,8 +22,9 @@ export const GoldWaveCanvas: React.FC<GoldWaveCanvasProps> = ({
     if (!ctx) return;
 
     const prefersReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    const spacing = density === 'hero' ? 28 : 38;
-    const mouse = { x: -9999, y: -9999, active: false, vx: 0, vy: 0 };
+    // Much finer grid spacing => significantly more dots across viewport
+    const spacing = density === 'hero' ? 12 : 20;
+    const mouse = { x: -9999, y: -9999, active: false };
     let rafId = 0;
     let width = 0;
     let height = 0;
@@ -43,9 +44,7 @@ export const GoldWaveCanvas: React.FC<GoldWaveCanvasProps> = ({
       const rect = canvas.getBoundingClientRect();
       const nx = e.clientX - rect.left;
       const ny = e.clientY - rect.top;
-      if (nx >= -80 && nx <= rect.width + 80 && ny >= -80 && ny <= rect.height + 80) {
-        mouse.vx = nx - mouse.x;
-        mouse.vy = ny - mouse.y;
+      if (nx >= -90 && nx <= rect.width + 90 && ny >= -90 && ny <= rect.height + 90) {
         mouse.x = nx;
         mouse.y = ny;
         mouse.active = true;
@@ -66,52 +65,65 @@ export const GoldWaveCanvas: React.FC<GoldWaveCanvasProps> = ({
     const startTime = performance.now();
 
     const drawFrame = (now: number) => {
-      const t = prefersReducedMotion ? 0 : (now - startTime) * 0.0014;
+      const t = prefersReducedMotion ? 0 : (now - startTime) * 0.00145;
       ctx.clearRect(0, 0, width, height);
 
       const cols = Math.ceil(width / spacing) + 2;
       const rows = Math.ceil(height / spacing) + 2;
-      const influenceRadius = 175;
+      const influenceRadius = density === 'hero' ? 175 : 140;
 
       for (let r = 0; r < rows; r++) {
         const baseY = r * spacing;
+        const rowCos = Math.cos(r * 0.13 - t * 0.75);
+        const rowShiftX = Math.cos(r * 0.12 + t * 0.55) * 1.8;
+
         for (let c = 0; c < cols; c++) {
           const baseX = c * spacing;
 
-          // Layered fluid wave harmonics
-          const wave1 = Math.sin(c * 0.24 + t) * Math.cos(r * 0.19 - t * 0.75);
-          const wave2 = Math.sin((c + r) * 0.14 - t * 1.15);
-          const waveHeight = wave1 * 0.65 + wave2 * 0.35;
+          // Layered fluid wave harmonics scaled for dense micro-dot mesh
+          const wave1 = Math.sin(c * 0.14 + t) * rowCos;
+          const wave2 = Math.sin((c + r) * 0.085 - t * 1.15);
+          const waveHeight = wave1 * 0.62 + wave2 * 0.38;
 
-          let px = baseX + Math.cos(r * 0.2 + t * 0.6) * 2.5;
-          let py = baseY + waveHeight * 7.5;
-          let radius = 1.15 + (waveHeight + 1) * 0.55;
-          let alpha = 0.14 + (waveHeight + 1) * 0.14;
-          let isChampagne = false;
+          let px = baseX + rowShiftX;
+          let py = baseY + waveHeight * 6.0;
+          // Smaller, sharper micro-dots (0.42px - 0.98px at rest)
+          let radius = (density === 'hero' ? 0.42 : 0.46) + (waveHeight + 1) * 0.28;
+          let alpha = 0.14 + (waveHeight + 1) * 0.15;
+          let specular = waveHeight > 0.45 ? 1 : 0; // 0 = bronze/gold, 1 = bright gold, 2 = champagne crest
 
           if (mouse.active) {
             const dx = px - mouse.x;
             const dy = py - mouse.y;
-            const dist = Math.hypot(dx, dy);
-            if (dist < influenceRadius) {
-              const norm = 1 - dist / influenceRadius;
-              const smooth = norm * norm * (3 - 2 * norm);
-              const ripple = Math.sin(dist * 0.065 - t * 4.5) * 6 * smooth;
-              const angle = Math.atan2(dy, dx);
-              px += Math.cos(angle) * (smooth * 14 + ripple);
-              py += Math.sin(angle) * (smooth * 14 + ripple) - smooth * 4;
-              radius += smooth * 2.1;
-              alpha = Math.min(0.95, alpha + smooth * 0.68);
-              isChampagne = smooth > 0.42;
+            if (Math.abs(dx) < influenceRadius && Math.abs(dy) < influenceRadius) {
+              const dist = Math.hypot(dx, dy);
+              if (dist < influenceRadius) {
+                const norm = 1 - dist / influenceRadius;
+                const smooth = norm * norm * (3 - 2 * norm);
+                const ripple = Math.sin(dist * 0.08 - t * 4.8) * 5.2 * smooth;
+                const angle = Math.atan2(dy, dx);
+                px += Math.cos(angle) * (smooth * 12 + ripple);
+                py += Math.sin(angle) * (smooth * 12 + ripple) - smooth * 3.2;
+                radius += smooth * 1.15;
+                alpha = Math.min(0.95, alpha + smooth * 0.72);
+                if (smooth > 0.36) specular = 2;
+                else if (smooth > 0.12) specular = 1;
+              }
             }
           }
 
           ctx.beginPath();
           ctx.arc(px, py, radius, 0, Math.PI * 2);
-          // Rich #D4AF37 metallic gold blending into warm #F3E5AB champagne peak near cursor
-          ctx.fillStyle = isChampagne
-            ? `rgba(243, 229, 171, ${alpha.toFixed(3)})`
-            : `rgba(212, 175, 55, ${alpha.toFixed(3)})`;
+          // Metallic 24k sheen: deep antique bronze trough -> 24k gold body -> champagne specular crest
+          if (specular === 2) {
+            ctx.fillStyle = `rgba(255, 241, 184, ${alpha.toFixed(3)})`;
+          } else if (specular === 1) {
+            ctx.fillStyle = `rgba(238, 203, 102, ${alpha.toFixed(3)})`;
+          } else if (waveHeight < -0.25) {
+            ctx.fillStyle = `rgba(154, 114, 28, ${(alpha * 0.92).toFixed(3)})`;
+          } else {
+            ctx.fillStyle = `rgba(212, 175, 55, ${alpha.toFixed(3)})`;
+          }
           ctx.fill();
         }
       }

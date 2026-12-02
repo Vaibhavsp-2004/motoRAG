@@ -10,7 +10,7 @@ import {
   type MotorcycleBrief,
   type CompareAnalysisResponse,
 } from '../services/api';
-import { getMotorcycleImage } from '../utils/motorcycleImages';
+import { getMotorcycleImage, getMotorcycleFallbackImage } from '../utils/motorcycleImages';
 import {
   Scale,
   Plus,
@@ -242,9 +242,21 @@ export const ComparePage = () => {
                         >
                           <div className="relative aspect-[16/10] bg-[#0A0B0E] rounded-lg overflow-hidden border border-[#222634] mb-3 flex items-center justify-center p-2">
                             <img
-                              src={getMotorcycleImage(bike.brand, bike.model, bike.body_type)}
+                              src={getMotorcycleImage(
+                                bike.brand,
+                                bike.model,
+                                bike.body_type,
+                                bike.image_url,
+                                bike.youtube_url
+                              )}
                               alt={`${bike.brand} ${bike.model}`}
                               referrerPolicy="no-referrer"
+                              onError={(e) => {
+                                const img = e.currentTarget;
+                                if (img.dataset.fallbackApplied) return;
+                                img.dataset.fallbackApplied = '1';
+                                img.src = getMotorcycleFallbackImage(bike.youtube_url);
+                              }}
                               className="w-full h-full object-contain"
                             />
                           </div>
@@ -269,7 +281,7 @@ export const ComparePage = () => {
                           <div className="flex items-center justify-between text-xs pt-1">
                             <span
                               className={`font-bold font-mono tabular-nums ${
-                                isCheapest ? 'text-[#E8C864]' : 'text-[#D4AF37]'
+                                isCheapest ? 'text-[#F3D97D]' : 'text-[#D4AF37]'
                               }`}
                             >
                               {price ? `₹${price.toLocaleString('en-IN')}` : 'On Request'}
@@ -325,7 +337,7 @@ export const ComparePage = () => {
                         <td
                           key={b.motorcycle_id}
                           className={`p-4 font-mono tabular-nums ${
-                            best ? 'text-[#E8C864] font-bold' : 'text-white'
+                            best ? 'text-[#F3D97D] font-bold' : 'text-white'
                           }`}
                         >
                           {p ? `${p} BHP` : 'N/A'}
@@ -345,7 +357,7 @@ export const ComparePage = () => {
                         <td
                           key={b.motorcycle_id}
                           className={`p-4 font-mono tabular-nums ${
-                            best ? 'text-[#E8C864] font-bold' : 'text-white'
+                            best ? 'text-[#F3D97D] font-bold' : 'text-white'
                           }`}
                         >
                           {t ? `${t} Nm` : 'N/A'}
@@ -365,7 +377,7 @@ export const ComparePage = () => {
                         <td
                           key={b.motorcycle_id}
                           className={`p-4 font-mono tabular-nums ${
-                            best ? 'text-[#E8C864] font-bold' : 'text-white'
+                            best ? 'text-[#F3D97D] font-bold' : 'text-white'
                           }`}
                         >
                           {m ? `${m} kmpl` : 'N/A'}
@@ -385,7 +397,7 @@ export const ComparePage = () => {
                         <td
                           key={b.motorcycle_id}
                           className={`p-4 font-mono tabular-nums ${
-                            best ? 'text-[#E8C864] font-bold' : 'text-white'
+                            best ? 'text-[#F3D97D] font-bold' : 'text-white'
                           }`}
                         >
                           {w ? `${w} kg` : 'N/A'}
@@ -405,7 +417,7 @@ export const ComparePage = () => {
                       return (
                         <td
                           key={b.motorcycle_id}
-                          className="p-4 font-mono tabular-nums text-[#E8C864] font-semibold"
+                          className="p-4 font-mono tabular-nums text-[#F3D97D] font-semibold"
                         >
                           {ptw ? `${ptw} BHP/ton` : 'N/A'}
                         </td>
@@ -487,7 +499,7 @@ export const ComparePage = () => {
                     </h2>
                   </div>
                   {analyzing && (
-                    <span className="text-xs font-mono text-[#E8C864] animate-pulse">
+                    <span className="text-xs font-mono text-[#F3D97D] animate-pulse">
                       Synthesizing matrix...
                     </span>
                   )}
@@ -496,7 +508,7 @@ export const ComparePage = () => {
                 {analysis ? (
                   <div className="space-y-6">
                     <div className="bg-[#161923] border border-[#D4AF37]/30 rounded-xl p-4 flex items-start gap-3">
-                      <Trophy className="w-5 h-5 text-[#E8C864] shrink-0 mt-0.5" />
+                      <Trophy className="w-5 h-5 text-[#F3D97D] shrink-0 mt-0.5" />
                       <p className="text-sm text-[#F3F4F6] leading-relaxed">
                         {analysis.verdict}
                       </p>
@@ -515,13 +527,13 @@ export const ComparePage = () => {
                           <div className="flex items-start justify-between gap-2">
                             <h3 className="text-base font-bold text-white">{item.name}</h3>
                             {analysis.winner_id === item.motorcycle_id && (
-                              <span className="text-[10px] font-mono uppercase font-bold px-2 py-0.5 rounded bg-[#D4AF37]/15 text-[#E8C864] border border-[#D4AF37]/30">
+                              <span className="text-[10px] font-mono uppercase font-bold px-2 py-0.5 rounded bg-[#D4AF37]/15 text-[#F3D97D] border border-[#D4AF37]/30">
                                 Top Pick
                               </span>
                             )}
                           </div>
 
-                          <div className="text-xs text-[#E8C864] font-medium">
+                          <div className="text-xs text-[#F3D97D] font-medium">
                             Best for: {item.best_for}
                           </div>
 
@@ -647,7 +659,7 @@ export const ComparePage = () => {
                         {bike.power_bhp ? `${bike.power_bhp} BHP` : ''}
                       </div>
                     </div>
-                    <span className="text-xs font-semibold text-[#E8C864]">Add +</span>
+                    <span className="text-xs font-semibold text-[#F3D97D]">Add +</span>
                   </div>
                 ))}
               </div>

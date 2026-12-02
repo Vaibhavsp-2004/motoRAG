@@ -1,10 +1,11 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { NavBar } from '../components/NavBar';
 import { GoldWaveCanvas } from '../components/GoldWaveCanvas';
 import { useSearch } from '../context/SearchContext';
 import { listMotorcycles, type MotorcycleBrief } from '../services/api';
-import { getMotorcycleImage } from '../utils/motorcycleImages';
+import { getMotorcycleImage, getMotorcycleFallbackImage } from '../utils/motorcycleImages';
+import { extractPromptProperties } from '../utils/promptParser';
 import { Search, ArrowRight, Gauge, Fuel, Zap } from 'lucide-react';
 
 const HERO_IMAGE = '/src/assets/images/hero_motorcycle_showcase_1791705992085.jpg';
@@ -13,9 +14,9 @@ const SPORT_IMAGE = '/src/assets/images/moto_sport_apex_1791706016325.jpg';
 const ROADSTER_IMAGE = '/src/assets/images/moto_classic_roadster_1791706029378.jpg';
 
 const QUICK_PROMPTS = [
+  'Faired motorcycles for track riding',
   'Royal Enfield Himalayan 450 vs Triumph Scrambler 400X for touring',
   'Best comfortable bike for daily Bangalore traffic and bad roads under 2.5 lakhs',
-  'TVS Apache RR 310 vs Yamaha R15 V4 for track day beginner',
   'Lightweight low seat height bike with dual-channel ABS for city commute',
 ];
 
@@ -32,6 +33,11 @@ export const HomePage = () => {
       setCatalog(data);
     });
   }, []);
+
+  const detectedProperties = useMemo(() => {
+    if (query.trim().length < 4) return [];
+    return extractPromptProperties(query).criteriaLabels;
+  }, [query]);
 
   const handleAsk = (textToAsk: string) => {
     if (!textToAsk.trim() || loading) return;
@@ -56,8 +62,8 @@ export const HomePage = () => {
     <div className="min-h-screen bg-[#0A0B0E] text-[#F3F4F6]">
       <NavBar />
 
-      {/* Hero Section with Interactive Metallic Gold Dot-Wave */}
-      <section className="relative overflow-hidden border-b border-[#222634]">
+      {/* Hero Section with Interactive 24k Metallic Gold Micro-Dot Wave */}
+      <section className="relative overflow-hidden border-b border-[#262B3A]">
         <div className="absolute inset-0 z-0">
           <img
             src={HERO_IMAGE}
@@ -70,14 +76,14 @@ export const HomePage = () => {
 
         <GoldWaveCanvas
           density="hero"
-          className="absolute inset-0 w-full h-full z-[1] opacity-90"
+          className="absolute inset-0 w-full h-full z-[1] opacity-95"
         />
 
         <div className="relative z-10 max-w-6xl mx-auto px-6 py-20 lg:py-28">
           <div className="max-w-3xl">
-            <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-widest text-[#D4AF37] mb-4">
+            <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-widest text-[#F3D97D] mb-4">
               <span>Grounded Motorcycle Intelligence</span>
-              <span aria-hidden="true">·</span>
+              <span aria-hidden="true" className="text-[#8E6817]">·</span>
               <span>4,600+ Verified Video Transcripts</span>
             </div>
 
@@ -88,11 +94,11 @@ export const HomePage = () => {
             </h1>
 
             <p className="text-lg text-[#9CA3AF] mb-8 leading-relaxed max-w-2xl">
-              Ask anything about ride ergonomics, real-world mileage, heating in traffic, or highway stability. Grounded directly in professional road test transcripts across 250+ motorcycles.
+              Ask anything about faired track machines, ride ergonomics, real-world mileage, or highway stability. Grounded directly in professional road test transcripts across 250+ motorcycles.
             </p>
 
             {/* Direct Ask Input */}
-            <div className="bg-[#12141B]/90 border border-[#2A2E3D] focus-within:border-[#D4AF37]/70 rounded-xl p-2 shadow-[0_12px_40px_rgba(0,0,0,0.55)] backdrop-blur-md mb-4 max-w-2xl transition-colors">
+            <div className="gold-metallic-panel focus-within:border-[#F3D97D]/75 rounded-xl p-2 backdrop-blur-md mb-3 max-w-2xl transition-colors">
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
@@ -100,24 +106,33 @@ export const HomePage = () => {
                 }}
                 className="flex items-center gap-2"
               >
-                <Search className="w-5 h-5 text-[#9CA3AF] ml-3 shrink-0" />
+                <Search className="w-5 h-5 text-[#D4AF37] ml-3 shrink-0" />
                 <input
                   type="text"
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
-                  placeholder="Ask a question or compare bikes (e.g. Scrambler 400X vs Himalayan 450)..."
+                  placeholder="Ask naturally (e.g. faired motorcycles for track riding under 12 lakhs)..."
                   className="w-full bg-transparent text-white placeholder-[#6B7280] px-2 py-2.5 text-sm focus:outline-none"
                 />
                 <button
                   type="submit"
                   disabled={loading || !query.trim()}
-                  className="gold-cta px-5 py-2.5 text-xs font-bold uppercase tracking-wider rounded-lg transition-all disabled:opacity-50 shrink-0 flex items-center gap-1.5 shadow-[0_0_20px_rgba(212,175,55,0.22)]"
+                  className="gold-cta px-5 py-2.5 text-xs font-bold uppercase tracking-wider rounded-lg transition-all disabled:opacity-50 shrink-0 flex items-center gap-1.5"
                 >
                   <span>Ask AI</span>
                   <ArrowRight className="w-3.5 h-3.5" />
                 </button>
               </form>
             </div>
+
+            {detectedProperties.length > 0 && (
+              <div className="mb-3 text-[11px] font-mono text-[#F3D97D]">
+                <span className="text-[#9CA3AF] font-sans uppercase tracking-wider mr-2">
+                  Auto-parsed filters:
+                </span>
+                {detectedProperties.join(' · ')}
+              </div>
+            )}
 
             {/* Quick Prompts */}
             <div className="flex flex-wrap items-center gap-2 text-xs text-[#9CA3AF]">
@@ -130,7 +145,7 @@ export const HomePage = () => {
                     setQuery(prompt);
                     handleAsk(prompt);
                   }}
-                  className="text-left bg-[#141720]/90 hover:bg-[#1D212D] hover:text-[#F3E5AB] border border-[#262B38] hover:border-[#D4AF37]/45 rounded-md px-2.5 py-1 transition-all truncate max-w-xs"
+                  className="text-left bg-[#141720]/90 hover:bg-[#1D212D] hover:text-[#FFF3C4] border border-[#262B38] hover:border-[#D4AF37]/55 rounded-md px-2.5 py-1 transition-all truncate max-w-xs"
                 >
                   {prompt}
                 </button>
@@ -152,12 +167,12 @@ export const HomePage = () => {
             <div className="text-xs text-[#9CA3AF] mt-1">Motorcycles with OEM specs</div>
           </div>
           <div>
-            <div className="text-2xl font-bold text-[#E8C864] tabular-nums font-mono">100%</div>
+            <div className="text-2xl font-bold gold-gradient-text tabular-nums font-mono">100%</div>
             <div className="text-xs text-[#9CA3AF] mt-1">Source-grounded citations</div>
           </div>
           <div>
-            <div className="text-2xl font-bold text-white tabular-nums font-mono">Pinecone + BM25</div>
-            <div className="text-xs text-[#9CA3AF] mt-1">Hybrid neural retrieval</div>
+            <div className="text-2xl font-bold text-white tabular-nums font-mono">Pinecone + BM25 + 1024d</div>
+            <div className="text-xs text-[#9CA3AF] mt-1">Compulsory hybrid vector retrieval</div>
           </div>
         </div>
       </section>
@@ -173,7 +188,7 @@ export const HomePage = () => {
           </div>
           <Link
             to="/finder"
-            className="text-xs font-semibold uppercase tracking-wider text-[#D4AF37] hover:text-[#F3E5AB] flex items-center gap-1 transition-colors"
+            className="text-xs font-semibold uppercase tracking-wider text-[#F3D97D] hover:text-[#FFF3C4] flex items-center gap-1 transition-colors"
           >
             <span>Open Custom Finder</span>
             <ArrowRight className="w-3.5 h-3.5" />
@@ -322,12 +337,25 @@ export const HomePage = () => {
                 >
                   <div className="relative aspect-[16/10] bg-[#0A0B0E] border-b border-[#202430] flex items-center justify-center p-3">
                     <img
-                      src={getMotorcycleImage(bike.brand, bike.model, bike.body_type)}
+                      src={getMotorcycleImage(
+                        bike.brand,
+                        bike.model,
+                        bike.body_type,
+                        bike.image_url,
+                        bike.youtube_url
+                      )}
                       alt={`${bike.brand} ${bike.model}`}
                       referrerPolicy="no-referrer"
+                      loading="lazy"
+                      onError={(e) => {
+                        const img = e.currentTarget;
+                        if (img.dataset.fallbackApplied) return;
+                        img.dataset.fallbackApplied = '1';
+                        img.src = getMotorcycleFallbackImage(bike.youtube_url);
+                      }}
                       className="w-full h-full object-contain group-hover:scale-105 transition-transform duration-300"
                     />
-                    <div className="absolute top-2.5 right-2.5 bg-black/80 backdrop-blur-sm text-[10px] font-semibold text-[#E8C864] px-2 py-0.5 rounded border border-[#D4AF37]/30">
+                    <div className="absolute top-2.5 right-2.5 bg-black/80 backdrop-blur-sm text-[10px] font-semibold text-[#F3D97D] px-2 py-0.5 rounded border border-[#D4AF37]/30">
                       {bike.body_type || 'Motorcycle'}
                     </div>
                   </div>
@@ -339,7 +367,7 @@ export const HomePage = () => {
                           <span className="text-xs font-semibold text-[#9CA3AF] uppercase tracking-wider">
                             {bike.brand}
                           </span>
-                          <h4 className="text-lg font-bold text-white group-hover:text-[#E8C864] transition-colors">
+                          <h4 className="text-lg font-bold text-white group-hover:text-[#F3D97D] transition-colors">
                             {bike.model}
                           </h4>
                         </div>

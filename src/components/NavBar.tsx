@@ -30,7 +30,7 @@ export const NavBar = () => {
   const navLinkClass = ({ isActive }: { isActive: boolean }) =>
     `text-sm font-medium transition-colors whitespace-nowrap shrink-0 pb-1 border-b-2 ${
       isActive
-        ? 'text-[#E8C864] border-[#D4AF37]'
+        ? 'text-[#F3D97D] border-[#D4AF37]'
         : 'text-[#9CA3AF] border-transparent hover:text-white'
     }`;
 
@@ -40,9 +40,9 @@ export const NavBar = () => {
         {/* Zone 1: Single wordmark */}
         <Link
           to="/"
-          className="text-lg font-bold tracking-tight text-white hover:text-[#E8C864] transition-colors whitespace-nowrap shrink-0 flex items-center gap-2.5"
+          className="text-lg font-bold tracking-tight text-white hover:text-[#F3D97D] transition-colors whitespace-nowrap shrink-0 flex items-center gap-2.5"
         >
-          <span className="w-2.5 h-2.5 bg-gradient-to-br from-[#F3E5AB] to-[#D4AF37] rounded-sm transform rotate-45 shadow-[0_0_10px_rgba(212,175,55,0.45)]" />
+          <span className="w-2.5 h-2.5 bg-gradient-to-br from-[#FFF3C4] to-[#D4AF37] rounded-sm transform rotate-45 shadow-[0_0_10px_rgba(212,175,55,0.45)]" />
           <span>motoRAG</span>
         </Link>
 
@@ -82,7 +82,7 @@ export const NavBar = () => {
               type="button"
               onClick={logout}
               title={`Signed in as ${user.email || 'Rider'} — Click to sign out`}
-              className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#E8C864] bg-[#141720] hover:bg-[#1B1F2B] border border-[#D4AF37]/30 rounded-lg transition-colors whitespace-nowrap"
+              className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#F3D97D] bg-[#141720] hover:bg-[#1B1F2B] border border-[#D4AF37]/30 rounded-lg transition-colors whitespace-nowrap"
             >
               <span className="max-w-[110px] truncate">
                 {user.displayName?.split(' ')[0] || 'Rider'}
@@ -147,7 +147,7 @@ export const NavBar = () => {
                   logout();
                   setMobileOpen(false);
                 }}
-                className="w-full flex items-center justify-between px-3 py-2 text-xs font-medium text-[#E8C864] bg-[#141720] border border-[#D4AF37]/30 rounded-lg"
+                className="w-full flex items-center justify-between px-3 py-2 text-xs font-medium text-[#F3D97D] bg-[#141720] border border-[#D4AF37]/30 rounded-lg"
               >
                 <span>{user.displayName || user.email}</span>
                 <span className="inline-flex items-center gap-1 text-[#9CA3AF]">

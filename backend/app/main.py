@@ -8,10 +8,12 @@ from typing import Any, Dict, List, Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import RedirectResponse, StreamingResponse
 
 from .agents import AgentOrchestrator, calculate_on_road_cost
 from .config import settings
+from .embeddings import independent_vector_engine
+from .images import motorcycle_image_resolver
 from .rag import HybridMotoStore, format_youtube_embed
 from .schemas import (
     AskRequest,
@@ -20,6 +22,7 @@ from .schemas import (
     CompareAnalyzeRequest,
     CompareAnalyzeResponse,
     DiscoveryRunResponse,
+    EmbeddingSimilarityRequest,
     MotorcycleBrief,
     OnRoadEstimateRequest,
     OnRoadEstimateResponse,
@@ -37,6 +40,8 @@ daily_scheduler = DailyDiscoveryScheduler(orchestrator)
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     store.load_data()
+    store.assert_pinecone_configured()
+    store.ensure_pinecone_corpus_synced()
     daily_scheduler.start()
     yield
     daily_scheduler.stop()
@@ -67,9 +72,91 @@ async def health() -> Dict[str, Any]:
         "chunks_loaded": len(store.chunks),
         "motorcycles_count": len(store.motorcycles),
         "pinecone_active": store.pinecone_active,
+        "pinecone_compulsory": True,
+        "vector_engine": independent_vector_engine.get_stats(),
         "cache_hit_rate": store.query_cache.hit_rate,
         "daily_discovery_last_run": daily_scheduler.last_run_at,
     }
+
+
+@app.get("/api/embeddings/status")
+@app.get("/embeddings/status")
+async def embeddings_status() -> Dict[str, Any]:
+    return {
+        "independent_vector_engine": independent_vector_engine.get_stats(),
+        "pinecone": {"compulsory": True, "configured": store.pinecone_active},
+        "bm25_chunks": len(store.chunks),
+    }
+
+
+@app.post("/api/embeddings/similarity")
+@app.post("/embeddings/similarity")
+async def embeddings_similarity(req: EmbeddingSimilarityRequest) -> Dict[str, Any]:
+    q_clean = req.query.strip()
+    q_vec = independent_vector_engine.embed_text(q_clean, {"brand": req.brand, "body_type": req.body_type})
+    pairwise = (
+        independent_vector_engine.compare_texts(q_clean, [t for t in req.compare_to if t.strip()])
+        if req.compare_to
+        else None
+    )
+
+    def _flt(rec: Dict[str, Any]) -> bool:
+        if req.brand and req.brand != "All" and (rec.get("brand") or "").lower() != req.brand.lower():
+            return False
+        if req.body_type and req.body_type != "All":
+            sp = store.find_specs(rec.get("brand"), rec.get("model"))
+            bt = ((sp.body_type if sp else None) or rec.get("body_type") or "").lower()
+            if req.body_type.lower() not in bt:
+                return False
+        return True
+
+    raw = independent_vector_engine.search_similar(
+        q_clean,
+        top_k=req.top_k * 3,
+        query_specs={"brand": req.brand, "body_type": req.body_type},
+        filter_fn=_flt,
+    )
+    seen = set()
+    matches = []
+    for m in raw:
+        key = m.get("motorcycle_id") or f"{m.get('brand')}_{m.get('model')}".lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        sp = store.find_specs(m.get("brand"), m.get("model"))
+        rec = store.chunks_by_id.get(m.get("chunk_id") or "", {})
+        yt = format_youtube_embed(rec.get("youtube_url"))
+        matches.append({
+            **m,
+            "image_url": motorcycle_image_resolver.get_cached(m.get("brand"), m.get("model"), yt),
+            "specs": sp.model_dump() if sp else None,
+        })
+        if len(matches) >= req.top_k:
+            break
+
+    return {
+        "query": q_clean,
+        "dimension": len(q_vec),
+        "independent_of_agents": True,
+        "pairwise_similarities": pairwise,
+        "matches": matches,
+    }
+
+
+@app.get("/api/motorcycles/image")
+@app.get("/motorcycles/image")
+async def motorcycle_image(
+    brand: str = Query(...),
+    model: str = Query(...),
+    youtube_url: Optional[str] = Query(default=None),
+    redirect: bool = Query(default=False),
+):
+    resolved = await motorcycle_image_resolver.resolve(brand, model, youtube_url)
+    if not resolved or not resolved.get("image_url"):
+        raise HTTPException(status_code=404, detail="No verified model image found")
+    if redirect:
+        return RedirectResponse(url=resolved["image_url"], status_code=302)
+    return resolved
 
 
 @app.get("/api/motorcycles", response_model=List[MotorcycleBrief])

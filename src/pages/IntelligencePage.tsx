@@ -4,11 +4,15 @@ import { GoldWaveCanvas } from '../components/GoldWaveCanvas';
 import { useAuth } from '../context/AuthContext';
 import {
   applyLaunchDiscovery,
+  computeVectorSimilarity,
   getAgentLaunches,
+  getEmbeddingsStatus,
   rejectLaunchDiscovery,
   runRagBenchmarks,
   triggerAgentDiscovery,
   type BenchmarkRunResponse,
+  type EmbeddingSimilarityResponse,
+  type EmbeddingsStatusResponse,
   type LaunchDiscoveryItem,
 } from '../services/api';
 import {
@@ -35,6 +39,8 @@ import {
   ChevronDown,
   ChevronUp,
   Sparkles,
+  Database,
+  Search,
 } from 'lucide-react';
 
 interface StoredBenchmarkSnapshot {
@@ -60,6 +66,10 @@ export const IntelligencePage = () => {
   const [runningBenchmark, setRunningBenchmark] = useState(false);
   const [savedSnapshots, setSavedSnapshots] = useState<StoredBenchmarkSnapshot[]>([]);
   const [showFastApiGuide, setShowFastApiGuide] = useState(true);
+  const [vecStatus, setVecStatus] = useState<EmbeddingsStatusResponse | null>(null);
+  const [simQuery, setSimQuery] = useState('faired motorcycles for track riding');
+  const [simResults, setSimResults] = useState<EmbeddingSimilarityResponse | null>(null);
+  const [simLoading, setSimLoading] = useState(false);
 
   const loadLaunches = async () => {
     setLoadingLaunches(true);
@@ -97,10 +107,34 @@ export const IntelligencePage = () => {
     }
   };
 
+  const loadVectorStatus = async () => {
+    try {
+      const st = await getEmbeddingsStatus();
+      setVecStatus(st);
+    } catch {
+      // ignore if offline
+    }
+  };
+
   useEffect(() => {
     loadLaunches();
     loadBenchmarkSnapshots();
+    loadVectorStatus();
   }, []);
+
+  const handleRunSimilarity = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!simQuery.trim() || simLoading) return;
+    setSimLoading(true);
+    try {
+      const res = await computeVectorSimilarity({ query: simQuery.trim(), top_k: 5 });
+      setSimResults(res);
+    } catch (err) {
+      console.error(err);
+    } finally {
+      setSimLoading(false);
+    }
+  };
 
   const syncLaunchToFirestore = async (item: LaunchDiscoveryItem) => {
     if (!isAdmin) return;
@@ -267,7 +301,7 @@ export const IntelligencePage = () => {
                 <button
                   type="button"
                   onClick={signInWithGoogle}
-                  className="px-4 py-2.5 rounded-xl text-xs font-semibold bg-[#161922] hover:bg-[#1E222E] border border-[#D4AF37]/40 text-[#E8C864] transition-colors"
+                  className="px-4 py-2.5 rounded-xl text-xs font-semibold bg-[#161922] hover:bg-[#1E222E] border border-[#D4AF37]/40 text-[#F3D97D] transition-colors"
                 >
                   Sign In for Admin Controls
                 </button>
@@ -276,7 +310,7 @@ export const IntelligencePage = () => {
           </div>
 
           {launchFeedback && (
-            <div className="mt-5 px-4 py-2.5 rounded-xl bg-[#D4AF37]/10 border border-[#D4AF37]/30 text-xs text-[#F3E5AB]">
+            <div className="mt-5 px-4 py-2.5 rounded-xl bg-[#D4AF37]/10 border border-[#D4AF37]/30 text-xs text-[#FFF3C4]">
               {launchFeedback}
             </div>
           )}
@@ -334,7 +368,7 @@ export const IntelligencePage = () => {
                             ? 'text-emerald-400 bg-emerald-500/10 border-emerald-500/30'
                             : item.verification_status === 'rejected'
                             ? 'text-[#9CA3AF] bg-[#1A1D27] border-[#2C3140]'
-                            : 'text-[#E8C864] bg-[#D4AF37]/10 border-[#D4AF37]/30'
+                            : 'text-[#F3D97D] bg-[#D4AF37]/10 border-[#D4AF37]/30'
                         }`}
                       >
                         {item.verification_status}
@@ -368,7 +402,7 @@ export const IntelligencePage = () => {
                       href={item.oem_url}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="text-xs font-medium text-[#D4AF37] hover:text-[#F3E5AB] inline-flex items-center gap-1"
+                      className="text-xs font-medium text-[#D4AF37] hover:text-[#FFF3C4] inline-flex items-center gap-1"
                     >
                       <span>Official OEM Source</span>
                       <ExternalLink className="w-3 h-3" />
@@ -433,7 +467,7 @@ export const IntelligencePage = () => {
               <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
                 <div className="bg-[#161923] border border-[#252A38] rounded-xl p-4">
                   <div className="text-[11px] text-[#9CA3AF]">Top-1 Accuracy</div>
-                  <div className="text-2xl font-extrabold text-[#E8C864] font-mono tabular-nums mt-1">
+                  <div className="text-2xl font-extrabold text-[#F3D97D] font-mono tabular-nums mt-1">
                     {benchmarkResult.top1_accuracy.toFixed(1)}%
                   </div>
                 </div>
@@ -472,7 +506,7 @@ export const IntelligencePage = () => {
                     {benchmarkResult.details.map((row) => (
                       <tr key={row.query} className="hover:bg-[#161923]">
                         <td className="py-3 pr-4 text-white max-w-md">{row.query}</td>
-                        <td className="py-3 px-4 font-medium text-[#E8C864]">{row.top_match}</td>
+                        <td className="py-3 px-4 font-medium text-[#F3D97D]">{row.top_match}</td>
                         <td className="py-3 px-4 font-mono tabular-nums text-white">
                           {row.precision_at_5.toFixed(0)}%
                         </td>
@@ -524,6 +558,101 @@ export const IntelligencePage = () => {
           )}
         </section>
 
+        {/* Section 2.5: Compulsory Pinecone & Independent Vector Similarity Module */}
+        <section className="bg-[#12141B] border border-[#242836] rounded-2xl p-6 sm:p-8 shadow-xl">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-5 mb-6 border-b border-[#202430]">
+            <div>
+              <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-widest text-[#D4AF37] mb-1">
+                <Database className="w-4 h-4" />
+                <span>Independent Vector Engine + Compulsory Pinecone</span>
+              </div>
+              <h2 className="text-xl font-bold text-white">
+                1024-Dim Embeddings &amp; Cosine Similarity Explorer
+              </h2>
+              <p className="text-xs text-[#9CA3AF] mt-1">
+                Runs independently of LLM agents with zero external API quota limits, powering compulsory Pinecone + BM25 + dense RRF retrieval.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={loadVectorStatus}
+              className="px-3.5 py-2 rounded-lg text-xs font-semibold bg-[#161922] hover:bg-[#1E222E] border border-[#2A2F3E] text-[#F3D97D] transition-colors shrink-0"
+            >
+              Refresh Index Stats
+            </button>
+          </div>
+
+          {vecStatus && (
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
+              <div className="bg-[#161923] border border-[#252A38] rounded-xl p-4">
+                <div className="text-[11px] text-[#9CA3AF]">Pinecone Index</div>
+                <div className="text-sm font-bold text-[#F3D97D] font-mono mt-1">
+                  {vecStatus.pinecone.index_name || 'moto-rag'} ({vecStatus.pinecone.metric || 'cosine'})
+                </div>
+              </div>
+              <div className="bg-[#161923] border border-[#252A38] rounded-xl p-4">
+                <div className="text-[11px] text-[#9CA3AF]">Pinecone Vectors</div>
+                <div className="text-2xl font-extrabold text-white font-mono tabular-nums mt-0.5">
+                  {(vecStatus.pinecone.total_record_count ?? 0).toLocaleString('en-IN')}
+                </div>
+              </div>
+              <div className="bg-[#161923] border border-[#252A38] rounded-xl p-4">
+                <div className="text-[11px] text-[#9CA3AF]">Dense Vector Dim</div>
+                <div className="text-2xl font-extrabold text-white font-mono tabular-nums mt-0.5">
+                  {vecStatus.independent_vector_engine.dimension}d
+                </div>
+              </div>
+              <div className="bg-[#161923] border border-[#252A38] rounded-xl p-4">
+                <div className="text-[11px] text-[#9CA3AF]">Independent Corpus</div>
+                <div className="text-2xl font-extrabold text-emerald-400 font-mono tabular-nums mt-0.5">
+                  {vecStatus.independent_vector_engine.indexed_chunks.toLocaleString('en-IN')}
+                </div>
+              </div>
+            </div>
+          )}
+
+          <form onSubmit={handleRunSimilarity} className="flex items-center gap-2 bg-[#0D0F15] border border-[#282D3C] focus-within:border-[#D4AF37]/70 rounded-xl p-1.5 mb-5">
+            <Search className="w-4 h-4 text-[#D4AF37] ml-3 shrink-0" />
+            <input
+              type="text"
+              value={simQuery}
+              onChange={(e) => setSimQuery(e.target.value)}
+              placeholder="Test direct cosine similarity (bypasses LLM agents)..."
+              className="w-full bg-transparent text-white placeholder-[#6B7280] px-2 py-2 text-xs focus:outline-none"
+            />
+            <button
+              type="submit"
+              disabled={simLoading || !simQuery.trim()}
+              className="gold-cta px-4 py-2 rounded-lg text-xs font-bold uppercase tracking-wider disabled:opacity-50 shrink-0"
+            >
+              {simLoading ? 'Scoring...' : 'Compute Cosine'}
+            </button>
+          </form>
+
+          {simResults && (
+            <div className="space-y-2.5">
+              <div className="text-[11px] font-mono text-[#9CA3AF]">
+                Dim: <span className="text-[#F3D97D]">{simResults.dimension}</span> · Agent-Independent: <span className="text-emerald-400">true</span>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {simResults.matches.map((m, idx) => (
+                  <div key={m.chunk_id} className="bg-[#161923] border border-[#252A38] rounded-xl p-3.5 flex items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="text-xs font-bold text-white truncate">
+                        #{idx + 1} · {m.brand} {m.model}
+                      </div>
+                      <p className="text-[11px] text-[#9CA3AF] mt-1 line-clamp-2">{m.snippet}</p>
+                    </div>
+                    <span className="font-mono text-xs font-bold text-[#F3D97D] shrink-0">
+                      {m.score.toFixed(4)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </section>
+
         {/* Section 3: FastAPI Backend Learning Reference */}
         <section className="bg-[#12141B] border border-[#242836] rounded-2xl p-6 shadow-xl">
           <button
@@ -538,7 +667,7 @@ export const IntelligencePage = () => {
                   Python FastAPI Backend Architecture (Learning Guide)
                 </h2>
                 <p className="text-xs text-[#9CA3AF]">
-                  Explore the standalone FastAPI + Pydantic v2 + Pinecone backend under <code className="text-[#E8C864]">/backend/</code>
+                  Explore the standalone FastAPI + Pydantic v2 + Pinecone backend under <code className="text-[#F3D97D]">/backend/</code>
                 </p>
               </div>
             </div>
@@ -555,26 +684,26 @@ export const IntelligencePage = () => {
                 <div className="font-semibold text-white">Module Map</div>
                 <ul className="space-y-1.5 font-mono text-[11px]">
                   <li>
-                    <span className="text-[#E8C864]">backend/app/main.py</span> — FastAPI routes, SSE streaming, CORS &amp; lifespan scheduler
+                    <span className="text-[#F3D97D]">backend/app/main.py</span> — FastAPI routes, SSE streaming, CORS &amp; lifespan scheduler
                   </li>
                   <li>
-                    <span className="text-[#E8C864]">backend/app/rag.py</span> — Pinecone hybrid dense+sparse RRF &amp; TTL+LRU cache
+                    <span className="text-[#F3D97D]">backend/app/rag.py</span> — Pinecone hybrid dense+sparse RRF &amp; TTL+LRU cache
                   </li>
                   <li>
-                    <span className="text-[#E8C864]">backend/app/agents.py</span> — 5 specialized rider &amp; launch intelligence agents
+                    <span className="text-[#F3D97D]">backend/app/agents.py</span> — 5 specialized rider &amp; launch intelligence agents
                   </li>
                   <li>
-                    <span className="text-[#E8C864]">backend/app/scheduler.py</span> — 24-hour daily launch &amp; watchdog task runner
+                    <span className="text-[#F3D97D]">backend/app/scheduler.py</span> — 24-hour daily launch &amp; watchdog task runner
                   </li>
                   <li>
-                    <span className="text-[#E8C864]">backend/app/security.py</span> — Firebase ID token verification &amp; SSRF URL validation
+                    <span className="text-[#F3D97D]">backend/app/security.py</span> — Firebase ID token verification &amp; SSRF URL validation
                   </li>
                 </ul>
               </div>
 
               <div className="space-y-2.5">
                 <div className="font-semibold text-white">Run FastAPI Locally &amp; Connect</div>
-                <pre className="bg-[#0A0B0E] border border-[#242836] rounded-xl p-3.5 font-mono text-[11px] text-[#E8C864] overflow-x-auto leading-relaxed">
+                <pre className="bg-[#0A0B0E] border border-[#242836] rounded-xl p-3.5 font-mono text-[11px] text-[#F3D97D] overflow-x-auto leading-relaxed">
 {`cd backend
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt

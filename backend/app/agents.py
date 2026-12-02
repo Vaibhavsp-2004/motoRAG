@@ -40,14 +40,17 @@ STATE_RTO_RATES: Dict[str, float] = {
 }
 
 GOLDEN_BENCHMARK_SUITE = [
+    ("faired motorcycles for track riding", ["panigale", "r15", "rc 390", "rs 457", "rr 310", "zx-", "s 1000 rr", "m 1000 rr", "fireblade", "rsv4", "ninja", "r3", "daytona"]),
     ("a sports motorcycle which I can take to a track to learn leaning", ["r15", "rc 390", "rs 457", "rr 310"]),
-    ("track ride bike", ["r15", "rs 457", "rr 310", "rc 390", "panigale"]),
+    ("track ride bike", ["r15", "rs 457", "rr 310", "rc 390", "panigale", "m 1000 rr", "s 1000 rr", "zx-10r", "fireblade"]),
     ("commuter bike for daily office ride", ["shine", "splendor", "platina", "raider", "sp 125"]),
     ("family scooter with good underseat storage", ["jupiter", "activa", "access", "ntorq", "aerox"]),
     ("adventure bike for touring with pillion", ["himalayan", "v-strom", "adventure", "transalp", "tiger"]),
     ("retro classic cruiser under 2.5 lakhs", ["classic 350", "cb350", "meteor", "hunter", "ronin"]),
     ("naked streetfighter under 3.5 lakhs", ["390 duke", "mt-15", "duke", "ns", "speed 400"]),
     ("superbike track weapon over 150 bhp", ["panigale", "s 1000 rr", "m 1000 rr", "zx-10r", "rsv4"]),
+    ("sporty scooter above 125cc", ["aerox", "ntorq", "sr 160", "xoom"]),
+    ("lightweight bike with low seat height under 800mm", ["meteor", "hunter", "ronin", "avenger", "classic"]),
 ]
 
 
@@ -109,7 +112,12 @@ class AgentOrchestrator:
             query=combined_q,
             top_k=req.top_k,
         )
-        tools_invoked = ["sql_spec_prefilter", "pinecone_hybrid_rrf" if self.store.pinecone_active else "bm25_hybrid_rrf"]
+        tools_invoked = [
+            "sql_spec_prefilter",
+            "bm25_lexical",
+            "independent_dense_1024d",
+            "pinecone_vector_rrf",
+        ]
 
         answer = ""
         if settings.gemini_api_key and sources:

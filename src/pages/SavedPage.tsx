@@ -7,7 +7,7 @@ import {
   getChunkDetails,
   type MotorcycleBrief,
 } from '../services/api';
-import { getMotorcycleImage } from '../utils/motorcycleImages';
+import { getMotorcycleImage, getMotorcycleFallbackImage } from '../utils/motorcycleImages';
 import {
   collection,
   deleteDoc,
@@ -259,7 +259,7 @@ export const SavedPage = () => {
         {!user && (
           <div className="mb-8 bg-[#12141B] border border-[#D4AF37]/30 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div className="text-xs text-[#D1D5DB]">
-              <strong className="text-[#E8C864]">Cloud Garage Sync:</strong> Sign in with Google to persist your shortlist, status tags, and test-ride notes across devices.
+              <strong className="text-[#F3D97D]">Cloud Garage Sync:</strong> Sign in with Google to persist your shortlist, status tags, and test-ride notes across devices.
             </div>
             <button
               type="button"
@@ -332,9 +332,21 @@ export const SavedPage = () => {
 
                     <div className="relative aspect-[16/9] bg-[#0A0B0E] rounded-lg overflow-hidden border border-[#222634] my-2 flex items-center justify-center p-2">
                       <img
-                        src={getMotorcycleImage(bike.brand, bike.model, bike.body_type)}
+                        src={getMotorcycleImage(
+                          bike.brand,
+                          bike.model,
+                          bike.body_type,
+                          bike.image_url,
+                          bike.youtube_url
+                        )}
                         alt={`${bike.brand} ${bike.model}`}
                         referrerPolicy="no-referrer"
+                        onError={(e) => {
+                          const img = e.currentTarget;
+                          if (img.dataset.fallbackApplied) return;
+                          img.dataset.fallbackApplied = '1';
+                          img.src = getMotorcycleFallbackImage(bike.youtube_url);
+                        }}
                         className="w-full h-full object-contain"
                       />
                     </div>
@@ -378,7 +390,7 @@ export const SavedPage = () => {
                             onChange={(e) =>
                               updateBikeMeta(bike, { statusTag: e.target.value as StatusTag })
                             }
-                            className="bg-[#181B24] border border-[#2B3040] rounded-md px-2.5 py-1 text-xs text-[#E8C864] focus:outline-none focus:border-[#D4AF37]"
+                            className="bg-[#181B24] border border-[#2B3040] rounded-md px-2.5 py-1 text-xs text-[#F3D97D] focus:outline-none focus:border-[#D4AF37]"
                           >
                             <option value="Shortlisted">Shortlisted</option>
                             <option value="Test Ride Booked">Test Ride Booked</option>
@@ -406,7 +418,7 @@ export const SavedPage = () => {
                   <div className="flex items-center justify-between pt-2">
                     <div>
                       <div className="text-[10px] text-[#6B7280]">Ex-Showroom</div>
-                      <div className="text-sm font-bold text-[#E8C864] font-mono tabular-nums">
+                      <div className="text-sm font-bold text-[#F3D97D] font-mono tabular-nums">
                         {price}
                       </div>
                     </div>

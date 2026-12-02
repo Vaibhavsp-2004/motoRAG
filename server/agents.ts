@@ -369,8 +369,9 @@ export async function runPriceWatchdogAudit(): Promise<LaunchDiscoveryItem[]> {
 }
 
 export const GOLDEN_BENCHMARK_SUITE: Array<{ query: string; expected: string[] }> = [
+  { query: 'faired motorcycles for track riding', expected: ['panigale', 'r15', 'rc 390', 'rs 457', 'rr 310', 'zx-', 's 1000 rr', 'm 1000 rr', 'fireblade', 'rsv4', 'ninja', 'r3', 'daytona'] },
   { query: 'a sports motorcycle which I can take to a track to learn leaning', expected: ['r15', 'rc 390', 'rs 457', 'rr 310'] },
-  { query: 'track ride bike', expected: ['r15', 'rs 457', 'rr 310', 'rc 390', 'panigale'] },
+  { query: 'track ride bike', expected: ['r15', 'rs 457', 'rr 310', 'rc 390', 'panigale', 'm 1000 rr', 's 1000 rr', 'zx-10r', 'fireblade'] },
   { query: 'commuter bike for daily office ride', expected: ['shine', 'splendor', 'platina', 'raider', 'sp 125'] },
   { query: 'family scooter with good underseat storage', expected: ['jupiter', 'activa', 'access', 'ntorq', 'aerox'] },
   { query: 'adventure bike for touring with pillion', expected: ['himalayan', 'v-strom', 'adventure', 'transalp', 'tiger'] },

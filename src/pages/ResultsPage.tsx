@@ -14,7 +14,7 @@ import {
   Send,
   MessageSquare,
 } from 'lucide-react';
-import { getMotorcycleImage } from '../utils/motorcycleImages';
+import { getMotorcycleImage, getMotorcycleFallbackImage } from '../utils/motorcycleImages';
 import {
   agentRecommend,
   askQuestionStream,
@@ -246,7 +246,7 @@ export const ResultsPage = () => {
               </p>
             )}
             {appliedCriteria.length > 0 && (
-              <div className="flex flex-wrap items-center gap-2 mt-2.5 text-[11px] text-[#E8C864] font-mono">
+              <div className="flex flex-wrap items-center gap-2 mt-2.5 text-[11px] text-[#F3D97D] font-mono">
                 <span className="text-[#6B7280] uppercase font-sans tracking-wider">
                   Criteria:
                 </span>
@@ -279,7 +279,7 @@ export const ResultsPage = () => {
               <span>Reviewer Consensus &amp; Verdict</span>
             </div>
             {(isStreaming || followupLoading) && (
-              <span className="text-[11px] font-mono text-[#E8C864] animate-pulse">
+              <span className="text-[11px] font-mono text-[#F3D97D] animate-pulse">
                 Streaming response...
               </span>
             )}
@@ -295,7 +295,7 @@ export const ResultsPage = () => {
 
           {/* Conversational Follow-up Advisor */}
           <div className="mt-8 pt-6 border-t border-[#202430]">
-            <div className="flex items-center gap-2 text-xs font-semibold text-[#E8C864] mb-3">
+            <div className="flex items-center gap-2 text-xs font-semibold text-[#F3D97D] mb-3">
               <MessageSquare className="w-3.5 h-3.5" />
               <span>Ask a Follow-Up Question to Refine Shortlist</span>
             </div>
@@ -331,7 +331,7 @@ export const ResultsPage = () => {
                   type="button"
                   disabled={followupLoading}
                   onClick={() => handleFollowup(prompt)}
-                  className="text-[11px] text-[#9CA3AF] hover:text-[#F3E5AB] bg-[#161923] hover:bg-[#1E2230] border border-[#252A38] hover:border-[#D4AF37]/40 rounded-md px-2.5 py-1 transition-colors"
+                  className="text-[11px] text-[#9CA3AF] hover:text-[#FFF3C4] bg-[#161923] hover:bg-[#1E2230] border border-[#252A38] hover:border-[#D4AF37]/40 rounded-md px-2.5 py-1 transition-colors"
                 >
                   {prompt}
                 </button>
@@ -351,7 +351,7 @@ export const ResultsPage = () => {
                 Direct road test quotes, specifications, and video reviews for each candidate motorcycle.
               </p>
             </div>
-            <span className="text-xs font-mono text-[#E8C864] tabular-nums font-semibold bg-[#D4AF37]/10 border border-[#D4AF37]/30 px-2.5 py-1 rounded-lg">
+            <span className="text-xs font-mono text-[#F3D97D] tabular-nums font-semibold bg-[#D4AF37]/10 border border-[#D4AF37]/30 px-2.5 py-1 rounded-lg">
               {activeSources.length} matching motorcycles
             </span>
           </div>
@@ -385,7 +385,7 @@ export const ResultsPage = () => {
                       {specs?.ex_showroom_price_inr && (
                         <div className="text-right">
                           <div className="text-[10px] text-[#6B7280]">Ex-Showroom</div>
-                          <div className="text-xs font-bold text-[#E8C864] font-mono tabular-nums">
+                          <div className="text-xs font-bold text-[#F3D97D] font-mono tabular-nums">
                             ₹{specs.ex_showroom_price_inr.toLocaleString('en-IN')}
                           </div>
                         </div>
@@ -394,9 +394,21 @@ export const ResultsPage = () => {
 
                     <div className="relative aspect-[16/9] bg-[#0A0B0E] rounded-lg overflow-hidden border border-[#222634] my-2 flex items-center justify-center p-2">
                       <img
-                        src={getMotorcycleImage(src.brand, src.model, specs?.body_type)}
+                        src={getMotorcycleImage(
+                          src.brand,
+                          src.model,
+                          specs?.body_type,
+                          src.image_url,
+                          src.youtube_url
+                        )}
                         alt={`${src.brand} ${src.model}`}
                         referrerPolicy="no-referrer"
+                        onError={(e) => {
+                          const img = e.currentTarget;
+                          if (img.dataset.fallbackApplied) return;
+                          img.dataset.fallbackApplied = '1';
+                          img.src = getMotorcycleFallbackImage(src.youtube_url);
+                        }}
                         className="w-full h-full object-contain"
                       />
                     </div>
@@ -449,7 +461,7 @@ export const ResultsPage = () => {
                   <div className="flex items-center justify-between gap-2 pt-4 mt-2 border-t border-[#202430]">
                     <Link
                       to={`/details/${bikeId}`}
-                      className="px-3 py-1.5 text-xs font-semibold text-[#E8C864] hover:text-[#090A0D] hover:bg-[#D4AF37] border border-[#D4AF37]/60 rounded-lg transition-colors flex items-center gap-1"
+                      className="px-3 py-1.5 text-xs font-semibold text-[#F3D97D] hover:text-[#090A0D] hover:bg-[#D4AF37] border border-[#D4AF37]/60 rounded-lg transition-colors flex items-center gap-1"
                     >
                       <span>Full Specs</span>
                       <ExternalLink className="w-3 h-3" />

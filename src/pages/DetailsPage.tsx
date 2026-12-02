@@ -9,7 +9,7 @@ import {
   type MotorcycleBrief,
   type Source,
 } from '../services/api';
-import { getMotorcycleImage } from '../utils/motorcycleImages';
+import { getMotorcycleImage, getMotorcycleFallbackImage } from '../utils/motorcycleImages';
 import { deleteDoc, doc, serverTimestamp, setDoc } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import {
@@ -185,7 +185,7 @@ export const DetailsPage = () => {
               {specs?.ex_showroom_price_inr && (
                 <div className="mr-4 text-left sm:text-right">
                   <div className="text-[11px] text-[#6B7280]">Ex-Showroom Price</div>
-                  <div className="text-xl sm:text-2xl font-extrabold text-[#E8C864] font-mono tabular-nums">
+                  <div className="text-xl sm:text-2xl font-extrabold text-[#F3D97D] font-mono tabular-nums">
                     ₹{specs.ex_showroom_price_inr.toLocaleString('en-IN')}
                   </div>
                 </div>
@@ -222,9 +222,21 @@ export const DetailsPage = () => {
           {/* Studio Showcase Image */}
           <div className="relative aspect-[21/9] sm:aspect-[24/9] bg-[#0A0B0E] rounded-xl overflow-hidden border border-[#232733] my-6 flex items-center justify-center p-4">
             <img
-              src={getMotorcycleImage(brand, model, specs?.body_type)}
+              src={getMotorcycleImage(
+                brand,
+                model,
+                specs?.body_type,
+                bike?.image_url || chunkSource?.image_url,
+                youtubeUrl
+              )}
               alt={`${brand} ${model}`}
               referrerPolicy="no-referrer"
+              onError={(e) => {
+                const img = e.currentTarget;
+                if (img.dataset.fallbackApplied) return;
+                img.dataset.fallbackApplied = '1';
+                img.src = getMotorcycleFallbackImage(youtubeUrl);
+              }}
               className="h-full object-contain"
             />
           </div>

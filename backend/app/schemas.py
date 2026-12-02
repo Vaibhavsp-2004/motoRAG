@@ -38,6 +38,7 @@ class Source(BaseModel):
     model: Optional[str] = None
     variant: Optional[str] = None
     youtube_url: Optional[str] = None
+    image_url: Optional[str] = None
     snippet: str
     specs: Optional[MotorcycleSpecs] = None
 
@@ -53,9 +54,18 @@ class MotorcycleBrief(BaseModel):
     power_bhp: Optional[float] = None
     mileage_kmpl: Optional[float] = None
     youtube_url: Optional[str] = None
+    image_url: Optional[str] = None
     official_source_url: Optional[str] = None
     last_verified_at: Optional[str] = None
     specs: Optional[MotorcycleSpecs] = None
+
+
+class EmbeddingSimilarityRequest(BaseModel):
+    query: str = Field(..., min_length=1, max_length=1500)
+    compare_to: Optional[List[str]] = None
+    brand: Optional[str] = None
+    body_type: Optional[str] = None
+    top_k: int = Field(default=8, ge=1, le=30)
 
 
 class AskRequest(BaseModel):

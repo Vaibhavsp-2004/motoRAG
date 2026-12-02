@@ -181,7 +181,7 @@ export const OnRoadCalculator: React.FC<OnRoadCalculatorProps> = ({
           <div className="text-[10px] uppercase tracking-wider text-[#9CA3AF]">
             Estimated On-Road ({stateCode})
           </div>
-          <div className="text-2xl font-extrabold text-[#E8C864] font-mono tabular-nums">
+          <div className="text-2xl font-extrabold text-[#F3D97D] font-mono tabular-nums">
             ₹{estimate.on_road_price_inr.toLocaleString('en-IN')}
           </div>
         </div>
@@ -345,7 +345,7 @@ export const OnRoadCalculator: React.FC<OnRoadCalculatorProps> = ({
                 <IndianRupee className="w-3.5 h-3.5 text-[#D4AF37]" />
                 <span>Monthly EMI</span>
               </div>
-              <div className="text-lg font-bold text-[#E8C864] font-mono tabular-nums mt-1">
+              <div className="text-lg font-bold text-[#F3D97D] font-mono tabular-nums mt-1">
                 ₹{estimate.monthly_emi_inr.toLocaleString('en-IN')}
               </div>
               <div className="text-[10px] text-[#6B7280] mt-0.5 font-mono">
