@@ -1,7 +1,5 @@
 import express from 'express';
 import cors from 'cors';
-import fs from 'fs';
-import readline from 'readline';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
@@ -10,6 +8,20 @@ import { requireAdminUser } from './server/auth.ts';
 import { PineconeHybridEngine, fuseWithRRF } from './server/pinecone.ts';
 import { independentVectorEngine } from './server/embeddings.ts';
 import { motorcycleImageResolver } from './server/images.ts';
+import {
+  getAllChunksSql,
+  getAllSpecsMapSql,
+  getChunkByIdSql,
+  getChunksByMotorcycleIdSql,
+  getDatabase,
+  getDatabaseStats,
+  getMotorcycleByIdSql,
+  queryMotorcyclesSql,
+  seedSqliteFromLegacyFilesIfNeeded,
+  upsertChunkSql,
+  upsertMotorcycleSql,
+  upsertSpecSql,
+} from './server/sqlite.ts';
 import {
   calculateOnRoadCost,
   discoverLatestLaunches,
@@ -705,98 +717,20 @@ class BM25Index {
   }
 }
 
-// In-memory state
+// In-memory search index caches hydrated from SQLite (data/motorag.db)
 const chunks: ChunkRecord[] = [];
 const chunksById = new Map<string, ChunkRecord>();
 const specsByBrandModel = new Map<string, MotorcycleSpecs>();
 let motorcycles: MotorcycleBrief[] = [];
 const bm25 = new BM25Index();
 
-// Parse CSV line safely
-function parseCsvLine(line: string): string[] {
-  const result: string[] = [];
-  let cur = '';
-  let inQuotes = false;
-  for (let i = 0; i < line.length; i++) {
-    const c = line[i];
-    if (c === '"') {
-      inQuotes = !inQuotes;
-    } else if (c === ',' && !inQuotes) {
-      result.push(cur.trim());
-      cur = '';
-    } else {
-      cur += c;
-    }
+function loadSpecsFromSql(): void {
+  specsByBrandModel.clear();
+  const dbSpecs = getAllSpecsMapSql();
+  for (const [k, s] of dbSpecs.entries()) {
+    specsByBrandModel.set(k, s);
   }
-  result.push(cur.trim());
-  return result;
-}
-
-// Load CSV specs
-function loadSpecs(): void {
-  const csvPath = path.resolve(process.cwd(), 'data/processed/ice_motorcycles.csv');
-  if (!fs.existsSync(csvPath)) {
-    console.warn('Specs CSV not found at:', csvPath);
-    return;
-  }
-
-  const raw = fs.readFileSync(csvPath, 'utf-8');
-  const lines = raw.split(/\r?\n/).filter((l) => l.trim().length > 0);
-  if (lines.length < 2) return;
-
-  const header = parseCsvLine(lines[0]);
-  const col = (name: string) => header.indexOf(name);
-
-  for (let i = 1; i < lines.length; i++) {
-    const row = parseCsvLine(lines[i]);
-    if (row.length < header.length) continue;
-
-    const brand = row[col('brand')];
-    const model = row[col('model')];
-    if (!brand || !model) continue;
-
-    const num = (idx: number) => {
-      const val = parseFloat(row[idx]);
-      return isNaN(val) ? undefined : val;
-    };
-
-    const specs: MotorcycleSpecs = {
-      brand,
-      model,
-      variant: row[col('variant')] || undefined,
-      body_type: row[col('body_type')] || undefined,
-      fuel_type: row[col('fuel_type')] || undefined,
-      segment_group: row[col('segment_group')] || undefined,
-      ex_showroom_price_inr: num(col('ex_showroom_price_inr')),
-      engine_cc: num(col('engine_cc_or_battery_kwh')),
-      power_bhp: num(col('power_bhp_or_kw')),
-      torque_nm: num(col('torque_nm')),
-      mileage_kmpl: num(col('mileage_kmpl_or_range_km')),
-      top_speed_kmph: num(col('top_speed_kmph')),
-      transmission: row[col('transmission')] || undefined,
-      kerb_weight_kg: num(col('kerb_weight_kg')),
-      seat_height_mm: num(col('seat_height_mm')),
-      ground_clearance_mm: num(col('ground_clearance_mm')),
-      fuel_tank_l: row[col('fuel_tank_l_or_charge_time_hrs')] || undefined,
-      wheelbase_mm: num(col('wheelbase_mm')),
-      braking_front: row[col('braking_front')] || undefined,
-      braking_rear: row[col('braking_rear')] || undefined,
-      abs_channels: row[col('abs_channels')] || undefined,
-      suspension_front: row[col('suspension_front')] || undefined,
-      suspension_rear: row[col('suspension_rear')] || undefined,
-      digital_cluster_yn: row[col('digital_cluster_yn')] || undefined,
-      bluetooth_yn: row[col('bluetooth_yn')] || undefined,
-      keyless_start_yn: row[col('keyless_start_yn')] || undefined,
-      usb_charging_yn: row[col('usb_charging_yn')] || undefined,
-      led_lighting_yn: row[col('led_lighting_yn')] || undefined,
-      warranty: row[col('warranty')] || undefined,
-    };
-
-    const key = `${brand.toLowerCase()}|${model.toLowerCase()}`;
-    specsByBrandModel.set(key, specs);
-  }
-
-  console.log(`Loaded specifications for ${specsByBrandModel.size} motorcycles.`);
+  console.log(`Loaded specifications for ${specsByBrandModel.size} motorcycles from SQLite.`);
 }
 
 function findSpecs(brand?: string, model?: string): MotorcycleSpecs | undefined {
@@ -819,76 +753,27 @@ function findSpecs(brand?: string, model?: string): MotorcycleSpecs | undefined 
   return undefined;
 }
 
-// Load chunks.jsonl
-async function loadChunks(): Promise<void> {
-  const filePath = path.resolve(process.cwd(), 'chunks.jsonl');
-  if (!fs.existsSync(filePath)) {
-    console.warn(`chunks.jsonl not found at ${filePath}`);
-    return;
+function loadChunksFromSql(): void {
+  chunks.length = 0;
+  chunksById.clear();
+
+  const dbChunks = getAllChunksSql();
+  for (const record of dbChunks) {
+    chunks.push(record);
+    chunksById.set(record.chunk_id, record);
   }
 
-  console.log(`Loading chunks from ${filePath}...`);
-  const fileStream = fs.createReadStream(filePath, { encoding: 'utf-8' });
-  const rl = readline.createInterface({ input: fileStream, crlfDelay: Infinity });
-
-  for await (const line of rl) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    try {
-      const record = JSON.parse(trimmed) as ChunkRecord;
-      if (!record.brand || record.brand === 'null' || !record.model || record.model === 'null') {
-        const parts = (record.motorcycle_id || '').split('_');
-        if (parts.length > 0 && parts[0]) {
-          record.brand = parts[0].toUpperCase();
-          record.model = parts
-            .slice(1)
-            .map((s) => s.charAt(0).toUpperCase() + s.slice(1))
-            .join(' ');
-        }
-      }
-      chunks.push(record);
-      chunksById.set(record.chunk_id, record);
-    } catch {
-      // skip corrupted line
-    }
-  }
-
-  console.log(`Loaded ${chunks.length} review chunks.`);
+  console.log(`Loaded ${chunks.length} review chunks from SQLite.`);
   bm25.build(chunks);
   independentVectorEngine.build(chunks, findSpecs);
   console.log(`Built 1024-dim Independent Vector Index (${independentVectorEngine.getStats().index_memory_mb} MB).`);
 
-  // Build motorcycles list with attached specs and verified image URLs
-  const seen = new Map<string, MotorcycleBrief>();
-  for (const c of chunks) {
-    if (c.motorcycle_id && !seen.has(c.motorcycle_id)) {
-      const matchedSpecs = findSpecs(c.brand, c.model);
-      const ytEmbed = formatYouTubeEmbedUrl(c.youtube_url);
-      seen.set(c.motorcycle_id, {
-        motorcycle_id: c.motorcycle_id,
-        brand: c.brand,
-        model: c.model,
-        variant: c.variant,
-        body_type: matchedSpecs?.body_type || c.body_type,
-        ex_showroom_price_inr: matchedSpecs?.ex_showroom_price_inr,
-        engine_cc: matchedSpecs?.engine_cc,
-        power_bhp: matchedSpecs?.power_bhp,
-        mileage_kmpl: matchedSpecs?.mileage_kmpl,
-        youtube_url: ytEmbed,
-        image_url: motorcycleImageResolver.getCached(c.brand, c.model, ytEmbed),
-        specs: matchedSpecs,
-      });
-    }
-  }
+  motorcycles = queryMotorcyclesSql({}, findSpecs).map((m) => ({
+    ...m,
+    image_url: m.image_url || motorcycleImageResolver.getCached(m.brand, m.model, m.youtube_url),
+  }));
 
-  motorcycles = Array.from(seen.values()).sort((a, b) => {
-    const brandA = a.brand || '';
-    const brandB = b.brand || '';
-    if (brandA !== brandB) return brandA.localeCompare(brandB);
-    return (a.model || '').localeCompare(b.model || '');
-  });
-
-  console.log(`Extracted ${motorcycles.length} unique motorcycle models.`);
+  console.log(`Loaded ${motorcycles.length} unique motorcycle models from SQLite.`);
 }
 
 function extractAppliedCriteria(
@@ -1180,7 +1065,8 @@ async function applyDiscoveryToCatalog(item: LaunchDiscoveryItem): Promise<numbe
     power_bhp: item.power_bhp,
     abs_channels: item.abs_channels,
   };
-  specsByBrandModel.set(`${item.brand.toLowerCase()}|${item.model.toLowerCase()}`, specs);
+  const specKey = upsertSpecSql(specs);
+  specsByBrandModel.set(specKey, specs);
 
   const snippets =
     item.review_takeaways && item.review_takeaways.length > 0
@@ -1210,6 +1096,7 @@ async function applyDiscoveryToCatalog(item: LaunchDiscoveryItem): Promise<numbe
       };
       chunks.push(rec);
       chunksById.set(cid, rec);
+      upsertChunkSql(rec);
       added += 1;
       pineconePayloads.push({
         id: cid,
@@ -1226,18 +1113,20 @@ async function applyDiscoveryToCatalog(item: LaunchDiscoveryItem): Promise<numbe
     }
   });
 
+  const newMoto: MotorcycleBrief = {
+    motorcycle_id: motoId,
+    brand: item.brand,
+    model: item.model,
+    variant: item.variant || 'Standard',
+    body_type: item.body_type,
+    ex_showroom_price_inr: item.ex_showroom_price_inr,
+    engine_cc: item.engine_cc,
+    power_bhp: item.power_bhp,
+    specs,
+  };
+  upsertMotorcycleSql(newMoto, specKey);
   if (!motorcycles.some((m) => m.motorcycle_id === motoId)) {
-    motorcycles.unshift({
-      motorcycle_id: motoId,
-      brand: item.brand,
-      model: item.model,
-      variant: item.variant || 'Standard',
-      body_type: item.body_type,
-      ex_showroom_price_inr: item.ex_showroom_price_inr,
-      engine_cc: item.engine_cc,
-      power_bhp: item.power_bhp,
-      specs,
-    });
+    motorcycles.unshift(newMoto);
   }
 
   if (added > 0) {
@@ -1298,8 +1187,14 @@ function getValidatedFastApiTarget(): string | null {
 
 async function startServer() {
   pineconeEngine.assertConfigured();
-  loadSpecs();
-  await loadChunks();
+  getDatabase();
+  const seedRes = await seedSqliteFromLegacyFilesIfNeeded();
+  if (seedRes.seeded) {
+    console.log('Initialized SQLite database (data/motorag.db).');
+  }
+  motorcycleImageResolver.reloadFromDatabase();
+  loadSpecsFromSql();
+  loadChunksFromSql();
 
   // Trigger compulsory Pinecone corpus sync (non-blocking if large, logs immediately)
   pineconeEngine
@@ -1397,6 +1292,7 @@ async function startServer() {
     res.json({
       status: 'ok',
       backend_engine: fastApiVerified ? 'fastapi-proxied' : 'node-gateway',
+      database: getDatabaseStats(),
       chunks_loaded: chunks.length,
       motorcycles_count: motorcycles.length,
       specs_loaded: specsByBrandModel.size,
@@ -1525,31 +1421,18 @@ async function startServer() {
 
   const handleMotorcycles = (req: express.Request, res: express.Response) => {
     const { category, brand, maxPrice, search } = req.query;
-    let list = [...motorcycles];
+    const parsedMax = maxPrice !== undefined && maxPrice !== '' ? Number(maxPrice) : undefined;
 
-    if (category && category !== 'All') {
-      list = list.filter((m) => m.body_type?.toLowerCase().includes(String(category).toLowerCase()));
-    }
-    if (brand && brand !== 'All') {
-      list = list.filter((m) => m.brand?.toLowerCase() === String(brand).toLowerCase());
-    }
-    if (maxPrice) {
-      const priceCap = Number(maxPrice);
-      if (!isNaN(priceCap)) {
-        list = list.filter((m) => !m.ex_showroom_price_inr || m.ex_showroom_price_inr <= priceCap);
-      }
-    }
-    if (search) {
-      const q = String(search).toLowerCase();
-      list = list.filter(
-        (m) =>
-          m.brand?.toLowerCase().includes(q) ||
-          m.model?.toLowerCase().includes(q) ||
-          m.body_type?.toLowerCase().includes(q)
-      );
-    }
+    const list = queryMotorcyclesSql(
+      {
+        category: category ? String(category) : undefined,
+        brand: brand ? String(brand) : undefined,
+        maxPrice: parsedMax !== undefined && !Number.isNaN(parsedMax) ? parsedMax : undefined,
+        search: search ? String(search) : undefined,
+      },
+      findSpecs
+    );
 
-    // Refresh cached image_url before returning
     const enriched = list.map((m) => ({
       ...m,
       image_url: m.image_url || motorcycleImageResolver.getCached(m.brand, m.model, m.youtube_url),
@@ -1563,25 +1446,23 @@ async function startServer() {
 
   const handleMotorcycleDetail = async (req: express.Request, res: express.Response) => {
     const id = req.params.id;
-    const bike = motorcycles.find((m) => m.motorcycle_id === id);
+    const bike = getMotorcycleByIdSql(id, findSpecs);
     if (!bike) {
       return res.status(404).json({ error: 'Motorcycle not found' });
     }
-    const bikeChunks = chunks
-      .filter((c) => c.motorcycle_id === id)
-      .slice(0, 10)
-      .map((c) => ({
-        chunk_id: c.chunk_id,
-        text: c.text,
-        youtube_url: formatYouTubeEmbedUrl(c.youtube_url),
-      }));
+    const bikeChunks = getChunksByMotorcycleIdSql(id, 10).map((c) => ({
+      chunk_id: c.chunk_id,
+      text: c.text,
+      youtube_url: formatYouTubeEmbedUrl(c.youtube_url),
+    }));
 
     let imageUrl = bike.image_url || motorcycleImageResolver.getCached(bike.brand, bike.model, bike.youtube_url);
     if ((!imageUrl || imageUrl.includes('ytimg.com')) && bike.brand && bike.model) {
       const liveResolved = await motorcycleImageResolver.resolve(bike.brand, bike.model, bike.youtube_url);
       if (liveResolved?.image_url) {
         imageUrl = liveResolved.image_url;
-        bike.image_url = imageUrl;
+        const memBike = motorcycles.find((m) => m.motorcycle_id === id);
+        if (memBike) memBike.image_url = imageUrl;
       }
     }
 
@@ -1597,7 +1478,7 @@ async function startServer() {
 
   const handleChunkDetails = (req: express.Request, res: express.Response) => {
     const chunkId = req.params.id;
-    const chunk = chunksById.get(chunkId);
+    const chunk = chunksById.get(chunkId) || getChunkByIdSql(chunkId);
     if (!chunk) {
       return res.status(404).json({ error: 'Chunk not found' });
     }

@@ -2,17 +2,13 @@
 
 from __future__ import annotations
 
-import json
 import re
 from datetime import datetime, timezone
-from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Dict, Optional
 
 import httpx
 
-from .config import settings
-
-CACHE_PATH = Path(settings.data_dir) / "image_cache.json"
+from .db import sqlite_repo
 
 BRAND_BIKEWALE_SLUG = {
     "aprilia": "aprilia-bikes",
@@ -70,23 +66,12 @@ def _cache_key(brand: str, model: str) -> str:
 class MotorcycleImageResolver:
     def __init__(self) -> None:
         self._cache: Dict[str, Dict[str, str]] = {}
-        self._load_disk()
 
-    def _load_disk(self) -> None:
-        if CACHE_PATH.exists():
-            try:
-                data = json.loads(CACHE_PATH.read_text(encoding="utf-8"))
-                if isinstance(data, dict):
-                    self._cache = data
-            except Exception:
-                self._cache = {}
-
-    def _save_disk(self) -> None:
+    def reload_from_db(self) -> None:
         try:
-            CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
-            CACHE_PATH.write_text(json.dumps(self._cache, indent=2), encoding="utf-8")
+            self._cache = sqlite_repo.load_image_cache()
         except Exception:
-            pass
+            self._cache = {}
 
     def get_cached(
         self,
@@ -94,6 +79,8 @@ class MotorcycleImageResolver:
         model: Optional[str],
         youtube_url: Optional[str] = None,
     ) -> Optional[str]:
+        if not self._cache:
+            self.reload_from_db()
         if brand and model:
             entry = self._cache.get(_cache_key(brand, model))
             if entry and entry.get("image_url"):
@@ -134,7 +121,7 @@ class MotorcycleImageResolver:
                             url = re.sub(r"/\d+x\d+/", "/664x374/", m.group(1).replace("&amp;", "&").strip())
                             entry = {"image_url": url, "source": "bikewale", "updated_at": now_iso}
                             self._cache[key] = entry
-                            self._save_disk()
+                            sqlite_repo.upsert_image_cache(brand, model, entry)
                             return entry
                 except Exception:
                     pass
@@ -143,7 +130,7 @@ class MotorcycleImageResolver:
         if yt_thumb:
             entry = {"image_url": yt_thumb, "source": "youtube_frame", "updated_at": now_iso}
             self._cache[key] = entry
-            self._save_disk()
+            sqlite_repo.upsert_image_cache(brand, model, entry)
             return entry
 
         return None

@@ -12,6 +12,7 @@ from fastapi.responses import RedirectResponse, StreamingResponse
 
 from .agents import AgentOrchestrator, calculate_on_road_cost
 from .config import settings
+from .db import sqlite_repo
 from .embeddings import independent_vector_engine
 from .images import motorcycle_image_resolver
 from .rag import HybridMotoStore, format_youtube_embed
@@ -69,6 +70,7 @@ async def health() -> Dict[str, Any]:
     return {
         "status": "ok",
         "backend_engine": "python-fastapi",
+        "database": sqlite_repo.get_stats(),
         "chunks_loaded": len(store.chunks),
         "motorcycles_count": len(store.motorcycles),
         "pinecone_active": store.pinecone_active,
@@ -167,20 +169,28 @@ async def list_motorcycles(
     maxPrice: Optional[float] = Query(default=None),
     search: Optional[str] = Query(default=None),
 ) -> List[MotorcycleBrief]:
-    items = list(store.motorcycles)
-    if category and category != "All":
-        items = [m for m in items if m.body_type and category.lower() in m.body_type.lower()]
-    if brand and brand != "All":
-        items = [m for m in items if m.brand and brand.lower() == m.brand.lower()]
-    if maxPrice is not None:
-        items = [m for m in items if not m.ex_showroom_price_inr or m.ex_showroom_price_inr <= maxPrice]
-    if search:
-        q = search.lower()
-        items = [
-            m
-            for m in items
-            if q in (m.brand or "").lower() or q in (m.model or "").lower() or q in (m.body_type or "").lower()
-        ]
+    items = sqlite_repo.query_motorcycles(
+        category=category,
+        brand=brand,
+        max_price=maxPrice,
+        search=search,
+        specs_lookup=store.find_specs,
+    )
+    if not items and store.motorcycles:
+        items = list(store.motorcycles)
+        if category and category != "All":
+            items = [m for m in items if m.body_type and category.lower() in m.body_type.lower()]
+        if brand and brand != "All":
+            items = [m for m in items if m.brand and brand.lower() == m.brand.lower()]
+        if maxPrice is not None:
+            items = [m for m in items if not m.ex_showroom_price_inr or m.ex_showroom_price_inr <= maxPrice]
+        if search:
+            q = search.lower()
+            items = [
+                m
+                for m in items
+                if q in (m.brand or "").lower() or q in (m.model or "").lower() or q in (m.body_type or "").lower()
+            ]
     return items
 
 

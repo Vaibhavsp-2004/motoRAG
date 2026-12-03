@@ -12,6 +12,7 @@ from google import genai
 from google.genai import types
 
 from .config import settings
+from .db import sqlite_repo
 from .rag import HybridMotoStore
 from .schemas import (
     BenchmarkQueryResult,
@@ -99,7 +100,10 @@ class AgentOrchestrator:
 
     def __init__(self, store: HybridMotoStore) -> None:
         self.store = store
-        self.discoveries: List[LaunchDiscoveryItem] = []
+        try:
+            self.discoveries: List[LaunchDiscoveryItem] = sqlite_repo.load_discoveries()
+        except Exception:
+            self.discoveries = []
 
     async def recommend(self, req: RecommendRequest) -> RecommendResponse:
         """Agent 2: Interactive Recommendation Agent with multi-turn follow-up context."""
@@ -244,6 +248,7 @@ class AgentOrchestrator:
         for d in discovered:
             if (d.brand.lower(), d.model.lower()) not in existing_keys:
                 self.discoveries.insert(0, d)
+                sqlite_repo.save_discovery(d)
 
         chunks_added = 0
         if apply_immediately:
@@ -297,6 +302,7 @@ class AgentOrchestrator:
         )
         if not any(d.brand == sample.brand and d.model == sample.model for d in self.discoveries):
             self.discoveries.insert(0, sample)
+            sqlite_repo.save_discovery(sample)
         return DiscoveryRunResponse(
             run_id=f"watch_{uuid.uuid4().hex[:10]}",
             status="completed",

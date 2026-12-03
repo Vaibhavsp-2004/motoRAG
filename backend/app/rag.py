@@ -2,20 +2,19 @@
 
 from __future__ import annotations
 
-import csv
 import hashlib
 import json
 import math
 import re
 import time
 from collections import OrderedDict
-from pathlib import Path
 from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 
 from google import genai
 from google.genai import types
 
 from .config import settings
+from .db import sqlite_repo
 from .embeddings import VECTOR_DIMENSION, independent_vector_engine
 from .images import motorcycle_image_resolver
 from .schemas import MotorcycleBrief, MotorcycleSpecs, Source
@@ -180,57 +179,13 @@ class HybridMotoStore:
         self.inverted.clear()
         self.df.clear()
 
-        csv_path = Path(settings.specs_csv_path)
-        if csv_path.exists():
-            with csv_path.open("r", encoding="utf-8", errors="ignore") as f:
-                reader = csv.DictReader(f)
-                for row in reader:
-                    brand = (row.get("Brand") or row.get("brand") or "").strip()
-                    model = (row.get("Model") or row.get("model") or "").strip()
-                    if not brand or not model:
-                        continue
-                    key = f"{brand.lower()}::{model.lower()}"
-                    if key in self.specs_map:
-                        continue
-                    self.specs_map[key] = MotorcycleSpecs(
-                        brand=brand,
-                        model=model,
-                        variant=(row.get("Variant") or row.get("variant") or "").strip() or None,
-                        body_type=(row.get("Body Type") or row.get("body_type") or "").strip() or None,
-                        segment_group=(row.get("Segment") or row.get("segment_group") or "").strip() or None,
-                        ex_showroom_price_inr=_safe_float(row.get("Ex-Showroom Price") or row.get("ex_showroom_price_inr")),
-                        engine_cc=_safe_float(row.get("engine_cc_or_battery_kwh") or row.get("Displacement") or row.get("engine_cc")),
-                        power_bhp=_safe_float(row.get("power_bhp_or_kw") or row.get("Max Power") or row.get("power_bhp")),
-                        torque_nm=_safe_float(row.get("Max Torque") or row.get("torque_nm")),
-                        mileage_kmpl=_safe_float(row.get("mileage_kmpl_or_range_km") or row.get("Mileage") or row.get("mileage_kmpl")),
-                        top_speed_kmph=_safe_float(row.get("Top Speed") or row.get("top_speed_kmph")),
-                        transmission=(row.get("Transmission") or row.get("transmission") or "").strip() or None,
-                        kerb_weight_kg=_safe_float(row.get("Kerb Weight") or row.get("kerb_weight_kg")),
-                        seat_height_mm=_safe_float(row.get("Seat Height") or row.get("seat_height_mm")),
-                        ground_clearance_mm=_safe_float(row.get("Ground Clearance") or row.get("ground_clearance_mm")),
-                        abs_channels=(row.get("ABS") or row.get("abs_channels") or "").strip() or None,
-                    )
-
-        chunks_file = Path(settings.chunks_path)
-        if not chunks_file.exists():
-            alt_chunks = Path(settings.data_dir) / "processed" / "chunks.jsonl"
-            if alt_chunks.exists():
-                chunks_file = alt_chunks
-
-        if chunks_file.exists():
-            with chunks_file.open("r", encoding="utf-8", errors="ignore") as f:
-                for line in f:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        rec = json.loads(line)
-                        self.chunks.append(rec)
-                        cid = rec.get("chunk_id")
-                        if cid:
-                            self.chunks_by_id[cid] = rec
-                    except json.JSONDecodeError:
-                        continue
+        sqlite_repo.seed_from_legacy_files_if_empty()
+        self.specs_map = sqlite_repo.load_all_specs()
+        self.chunks = sqlite_repo.load_all_chunks()
+        for rec in self.chunks:
+            cid = rec.get("chunk_id")
+            if cid:
+                self.chunks_by_id[cid] = rec
 
         self._rebuild_bm25_and_catalog()
 
@@ -303,6 +258,7 @@ class HybridMotoStore:
         verified_at: str,
     ) -> int:
         """Idempotently upsert a newly discovered motorcycle into the live catalog, BM25 & Pinecone."""
+        spec_key = sqlite_repo.upsert_spec(specs)
         key = f"{specs.brand.lower()}::{specs.model.lower()}"
         self.specs_map[key] = specs
         added_chunks = 0
@@ -322,6 +278,7 @@ class HybridMotoStore:
             if cid not in self.chunks_by_id:
                 self.chunks.append(rec)
                 self.chunks_by_id[cid] = rec
+                sqlite_repo.upsert_chunk(rec)
                 added_chunks += 1
 
         self._rebuild_bm25_and_catalog()
@@ -329,6 +286,7 @@ class HybridMotoStore:
             if m.motorcycle_id == motorcycle_id:
                 m.official_source_url = oem_url
                 m.last_verified_at = verified_at
+                sqlite_repo.upsert_motorcycle(m, spec_key)
 
         self._upsert_pinecone_chunks(motorcycle_id, specs, review_snippets)
         self.query_cache.invalidate_all()

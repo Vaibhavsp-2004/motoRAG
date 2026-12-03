@@ -1,13 +1,13 @@
-import fs from 'fs';
-import path from 'path';
+import {
+  getAllImageCacheSql,
+  upsertImageCacheSql,
+} from './sqlite.ts';
 
 export interface CachedImageEntry {
   image_url: string;
   source: 'bikewale' | 'zigwheels' | 'wikipedia' | 'youtube_frame';
   updated_at: string;
 }
-
-const IMAGE_CACHE_PATH = path.resolve(process.cwd(), 'data', 'image_cache.json');
 
 const BRAND_BIKEWALE_SLUG: Record<string, string> = {
   'aprilia': 'aprilia-bikes',
@@ -113,47 +113,23 @@ class MotorcycleImageResolver {
   private cache = new Map<string, CachedImageEntry>();
   private brandCatalogImages = new Map<string, string[]>();
   private inflight = new Map<string, Promise<CachedImageEntry | null>>();
-  private dirty = false;
 
-  constructor() {
-    this.loadFromDisk();
-  }
-
-  private loadFromDisk(): void {
+  public reloadFromDatabase(): void {
     try {
-      if (fs.existsSync(IMAGE_CACHE_PATH)) {
-        const parsed = JSON.parse(fs.readFileSync(IMAGE_CACHE_PATH, 'utf-8'));
-        if (parsed && typeof parsed === 'object') {
-          for (const [k, v] of Object.entries(parsed)) {
-            const entry = v as CachedImageEntry;
-            if (entry?.image_url) {
-              this.cache.set(k, entry);
-            }
-          }
-        }
+      const dbEntries = getAllImageCacheSql();
+      this.cache.clear();
+      for (const [k, v] of dbEntries.entries()) {
+        this.cache.set(k, v);
       }
     } catch {
-      // ignore corrupt cache file
-    }
-  }
-
-  public saveToDisk(): void {
-    if (!this.dirty) return;
-    try {
-      const dir = path.dirname(IMAGE_CACHE_PATH);
-      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-      const obj: Record<string, CachedImageEntry> = {};
-      for (const [k, v] of this.cache.entries()) {
-        obj[k] = v;
-      }
-      fs.writeFileSync(IMAGE_CACHE_PATH, JSON.stringify(obj, null, 2), 'utf-8');
-      this.dirty = false;
-    } catch {
-      // non-fatal on read-only fs
+      // ignore if DB not yet seeded
     }
   }
 
   public getCached(brand?: string, model?: string, youtubeUrl?: string): string | undefined {
+    if (this.cache.size === 0) {
+      this.reloadFromDatabase();
+    }
     if (brand && model) {
       const entry = this.cache.get(cacheKey(brand, model));
       if (entry?.image_url) return entry.image_url;
@@ -163,11 +139,18 @@ class MotorcycleImageResolver {
 
   public setCached(brand: string, model: string, entry: CachedImageEntry): void {
     this.cache.set(cacheKey(brand, model), entry);
-    this.dirty = true;
+    try {
+      upsertImageCacheSql(brand, model, entry);
+    } catch {
+      // non-fatal
+    }
   }
 
-  public getStats(): { cached_count: number } {
-    return { cached_count: this.cache.size };
+  public getStats(): { cached_count: number; storage: string } {
+    if (this.cache.size === 0) {
+      this.reloadFromDatabase();
+    }
+    return { cached_count: this.cache.size, storage: 'sqlite' };
   }
 
   private async fetchText(url: string, timeoutMs = 5500): Promise<string | null> {
@@ -307,7 +290,6 @@ class MotorcycleImageResolver {
       if (bwUrl) {
         const entry: CachedImageEntry = { image_url: bwUrl, source: 'bikewale', updated_at: nowIso };
         this.setCached(brand, model, entry);
-        this.saveToDisk();
         return entry;
       }
 
@@ -315,7 +297,6 @@ class MotorcycleImageResolver {
       if (wikiUrl) {
         const entry: CachedImageEntry = { image_url: wikiUrl, source: 'wikipedia', updated_at: nowIso };
         this.setCached(brand, model, entry);
-        this.saveToDisk();
         return entry;
       }
 
@@ -323,7 +304,6 @@ class MotorcycleImageResolver {
       if (ytThumb) {
         const entry: CachedImageEntry = { image_url: ytThumb, source: 'youtube_frame', updated_at: nowIso };
         this.setCached(brand, model, entry);
-        this.saveToDisk();
         return entry;
       }
 

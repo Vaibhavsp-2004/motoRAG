@@ -2,17 +2,14 @@
 
 from __future__ import annotations
 
-import json
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from typing import Optional
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from .agents import AgentOrchestrator
 from .config import settings
-
-STATE_FILE = Path(__file__).resolve().parents[1] / "scheduler_state.json"
+from .db import sqlite_repo
 
 
 class DailyDiscoveryScheduler:
@@ -23,17 +20,15 @@ class DailyDiscoveryScheduler:
         self._load_state()
 
     def _load_state(self) -> None:
-        if STATE_FILE.exists():
-            try:
-                data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
-                self.last_run_at = data.get("last_run_at")
-            except Exception:
-                self.last_run_at = None
+        try:
+            self.last_run_at = sqlite_repo.get_metadata("daily_discovery_last_run")
+        except Exception:
+            self.last_run_at = None
 
     def _save_state(self, ts: str) -> None:
         self.last_run_at = ts
         try:
-            STATE_FILE.write_text(json.dumps({"last_run_at": ts}), encoding="utf-8")
+            sqlite_repo.set_metadata("daily_discovery_last_run", ts)
         except Exception:
             pass
 

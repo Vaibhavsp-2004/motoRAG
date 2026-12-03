@@ -1,0 +1,627 @@
+"""Relational SQLite Repository Layer (0-cost, local SQL via Python stdlib sqlite3)."""
+
+from __future__ import annotations
+
+import csv
+import json
+import re
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from .config import settings
+from .schemas import LaunchDiscoveryItem, MotorcycleBrief, MotorcycleSpecs
+
+
+def _safe_float(val: Any) -> Optional[float]:
+    if val is None:
+        return None
+    cleaned = re.sub(r"[^0-9.]", "", str(val))
+    if not cleaned:
+        return None
+    try:
+        return float(cleaned)
+    except ValueError:
+        return None
+
+
+def _spec_key(brand: str, model: str) -> str:
+    return f"{brand.strip().lower()}|{model.strip().lower()}"
+
+
+def _format_yt_embed(url: Optional[str]) -> Optional[str]:
+    if not url:
+        return None
+    if "/embed/" in url:
+        return url
+    short_m = re.search(r"youtu\.be/([a-zA-Z0-9_-]+)", url)
+    if short_m:
+        return f"https://www.youtube.com/embed/{short_m.group(1)}"
+    watch_m = re.search(r"[?&]v=([a-zA-Z0-9_-]+)", url)
+    if watch_m:
+        return f"https://www.youtube.com/embed/{watch_m.group(1)}"
+    return url
+
+
+class SQLiteMotoRepository:
+    def __init__(self, db_path: Optional[Path] = None) -> None:
+        self.db_path = db_path or (Path(settings.data_dir) / "motorag.db")
+        self._ensure_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self.db_path), timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute("PRAGMA synchronous = NORMAL;")
+        conn.execute("PRAGMA foreign_keys = ON;")
+        return conn
+
+    def _ensure_schema(self) -> None:
+        with self._connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS motorcycle_specs (
+                    spec_key TEXT PRIMARY KEY,
+                    brand TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    variant TEXT,
+                    body_type TEXT,
+                    fuel_type TEXT,
+                    segment_group TEXT,
+                    ex_showroom_price_inr REAL,
+                    engine_cc REAL,
+                    power_bhp REAL,
+                    torque_nm REAL,
+                    mileage_kmpl REAL,
+                    top_speed_kmph REAL,
+                    transmission TEXT,
+                    kerb_weight_kg REAL,
+                    seat_height_mm REAL,
+                    ground_clearance_mm REAL,
+                    fuel_tank_l TEXT,
+                    wheelbase_mm REAL,
+                    braking_front TEXT,
+                    braking_rear TEXT,
+                    abs_channels TEXT,
+                    suspension_front TEXT,
+                    suspension_rear TEXT,
+                    digital_cluster_yn TEXT,
+                    bluetooth_yn TEXT,
+                    keyless_start_yn TEXT,
+                    usb_charging_yn TEXT,
+                    led_lighting_yn TEXT,
+                    warranty TEXT,
+                    updated_at TEXT DEFAULT (datetime('now'))
+                );
+                CREATE INDEX IF NOT EXISTS idx_specs_brand ON motorcycle_specs(brand);
+                CREATE INDEX IF NOT EXISTS idx_specs_body_type ON motorcycle_specs(body_type);
+                CREATE INDEX IF NOT EXISTS idx_specs_price ON motorcycle_specs(ex_showroom_price_inr);
+                CREATE INDEX IF NOT EXISTS idx_specs_cc ON motorcycle_specs(engine_cc);
+
+                CREATE TABLE IF NOT EXISTS motorcycles (
+                    motorcycle_id TEXT PRIMARY KEY,
+                    brand TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    variant TEXT,
+                    body_type TEXT,
+                    ex_showroom_price_inr REAL,
+                    engine_cc REAL,
+                    power_bhp REAL,
+                    mileage_kmpl REAL,
+                    youtube_url TEXT,
+                    image_url TEXT,
+                    spec_key TEXT REFERENCES motorcycle_specs(spec_key) ON DELETE SET NULL,
+                    official_source_url TEXT,
+                    last_verified_at TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_motorcycles_brand ON motorcycles(brand);
+                CREATE INDEX IF NOT EXISTS idx_motorcycles_body_type ON motorcycles(body_type);
+                CREATE INDEX IF NOT EXISTS idx_motorcycles_price ON motorcycles(ex_showroom_price_inr);
+
+                CREATE TABLE IF NOT EXISTS review_chunks (
+                    chunk_id TEXT PRIMARY KEY,
+                    motorcycle_id TEXT NOT NULL,
+                    brand TEXT,
+                    model TEXT,
+                    variant TEXT,
+                    body_type TEXT,
+                    segment_group TEXT,
+                    youtube_url TEXT,
+                    chunk_index INTEGER,
+                    word_count INTEGER,
+                    text TEXT NOT NULL,
+                    embedding_text TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_chunks_motorcycle_id ON review_chunks(motorcycle_id);
+                CREATE INDEX IF NOT EXISTS idx_chunks_brand ON review_chunks(brand);
+
+                CREATE TABLE IF NOT EXISTS image_cache (
+                    cache_key TEXT PRIMARY KEY,
+                    brand TEXT,
+                    model TEXT,
+                    image_url TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS launch_discoveries (
+                    discovery_id TEXT PRIMARY KEY,
+                    brand TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    variant TEXT,
+                    body_type TEXT NOT NULL,
+                    ex_showroom_price_inr REAL NOT NULL,
+                    engine_cc REAL NOT NULL,
+                    power_bhp REAL NOT NULL,
+                    abs_channels TEXT NOT NULL,
+                    oem_url TEXT NOT NULL,
+                    diff_summary TEXT NOT NULL,
+                    verification_status TEXT NOT NULL,
+                    agent_source TEXT NOT NULL,
+                    discovered_at TEXT NOT NULL,
+                    review_takeaways_json TEXT
+                );
+
+                CREATE TABLE IF NOT EXISTS agent_runs (
+                    run_id TEXT PRIMARY KEY,
+                    agent_type TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    discovered_count INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS app_metadata (
+                    key TEXT PRIMARY KEY,
+                    value TEXT
+                );
+                """
+            )
+
+    def _count(self, conn: sqlite3.Connection, table: str) -> int:
+        row = conn.execute(f"SELECT COUNT(*) AS cnt FROM {table}").fetchone()
+        return int(row["cnt"] if row else 0)
+
+    def seed_from_legacy_files_if_empty(self) -> None:
+        with self._connect() as conn:
+            if self._count(conn, "motorcycle_specs") == 0:
+                csv_path = Path(settings.specs_csv_path)
+                if csv_path.exists():
+                    with csv_path.open("r", encoding="utf-8", errors="ignore") as f:
+                        reader = csv.DictReader(f)
+                        for row in reader:
+                            brand = (row.get("Brand") or row.get("brand") or "").strip()
+                            model = (row.get("Model") or row.get("model") or "").strip()
+                            if not brand or not model:
+                                continue
+                            conn.execute(
+                                """
+                                INSERT OR REPLACE INTO motorcycle_specs (
+                                    spec_key, brand, model, variant, body_type, fuel_type, segment_group,
+                                    ex_showroom_price_inr, engine_cc, power_bhp, torque_nm, mileage_kmpl,
+                                    top_speed_kmph, transmission, kerb_weight_kg, seat_height_mm,
+                                    ground_clearance_mm, abs_channels
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                (
+                                    _spec_key(brand, model),
+                                    brand,
+                                    model,
+                                    (row.get("Variant") or row.get("variant") or "").strip() or None,
+                                    (row.get("Body Type") or row.get("body_type") or "").strip() or None,
+                                    (row.get("fuel_type") or "").strip() or None,
+                                    (row.get("Segment") or row.get("segment_group") or "").strip() or None,
+                                    _safe_float(row.get("Ex-Showroom Price") or row.get("ex_showroom_price_inr")),
+                                    _safe_float(row.get("engine_cc_or_battery_kwh") or row.get("Displacement") or row.get("engine_cc")),
+                                    _safe_float(row.get("power_bhp_or_kw") or row.get("Max Power") or row.get("power_bhp")),
+                                    _safe_float(row.get("Max Torque") or row.get("torque_nm")),
+                                    _safe_float(row.get("mileage_kmpl_or_range_km") or row.get("Mileage") or row.get("mileage_kmpl")),
+                                    _safe_float(row.get("Top Speed") or row.get("top_speed_kmph")),
+                                    (row.get("Transmission") or row.get("transmission") or "").strip() or None,
+                                    _safe_float(row.get("Kerb Weight") or row.get("kerb_weight_kg")),
+                                    _safe_float(row.get("Seat Height") or row.get("seat_height_mm")),
+                                    _safe_float(row.get("Ground Clearance") or row.get("ground_clearance_mm")),
+                                    (row.get("ABS") or row.get("abs_channels") or "").strip() or None,
+                                ),
+                            )
+
+            if self._count(conn, "image_cache") == 0:
+                img_file = Path(settings.data_dir) / "image_cache.json"
+                if img_file.exists():
+                    try:
+                        data = json.loads(img_file.read_text(encoding="utf-8"))
+                        if isinstance(data, dict):
+                            for k, v in data.items():
+                                if not isinstance(v, dict) or not v.get("image_url"):
+                                    continue
+                                parts = k.split("|", 1)
+                                conn.execute(
+                                    """
+                                    INSERT OR IGNORE INTO image_cache (cache_key, brand, model, image_url, source, updated_at)
+                                    VALUES (?, ?, ?, ?, ?, ?)
+                                    """,
+                                    (
+                                        k.lower(),
+                                        parts[0] if len(parts) > 0 else None,
+                                        parts[1] if len(parts) > 1 else None,
+                                        v["image_url"],
+                                        v.get("source", "bikewale"),
+                                        v.get("updated_at", datetime.now(timezone.utc).isoformat()),
+                                    ),
+                                )
+                    except Exception:
+                        pass
+
+            if self._count(conn, "review_chunks") == 0:
+                chunks_file = Path(settings.chunks_path)
+                if not chunks_file.exists():
+                    alt = Path(settings.data_dir) / "processed" / "chunks.jsonl"
+                    if alt.exists():
+                        chunks_file = alt
+                if chunks_file.exists():
+                    with chunks_file.open("r", encoding="utf-8", errors="ignore") as f:
+                        for line in f:
+                            line = line.strip()
+                            if not line:
+                                continue
+                            try:
+                                rec = json.loads(line)
+                            except json.JSONDecodeError:
+                                continue
+                            cid = rec.get("chunk_id")
+                            txt = rec.get("text")
+                            if not cid or not txt:
+                                continue
+                            conn.execute(
+                                """
+                                INSERT OR IGNORE INTO review_chunks (
+                                    chunk_id, motorcycle_id, brand, model, variant, body_type,
+                                    segment_group, youtube_url, chunk_index, word_count, text, embedding_text
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                (
+                                    cid,
+                                    rec.get("motorcycle_id") or "",
+                                    rec.get("brand"),
+                                    rec.get("model"),
+                                    rec.get("variant"),
+                                    rec.get("body_type"),
+                                    rec.get("segment_group"),
+                                    rec.get("youtube_url"),
+                                    rec.get("chunk_index"),
+                                    rec.get("word_count"),
+                                    txt,
+                                    rec.get("embedding_text"),
+                                ),
+                            )
+
+            if self._count(conn, "motorcycles") == 0 and self._count(conn, "review_chunks") > 0:
+                spec_rows = conn.execute("SELECT * FROM motorcycle_specs").fetchall()
+                spec_lookup = {r["spec_key"]: r for r in spec_rows}
+                img_rows = conn.execute("SELECT cache_key, image_url FROM image_cache").fetchall()
+                img_lookup = {r["cache_key"]: r["image_url"] for r in img_rows}
+                distinct = conn.execute(
+                    """
+                    SELECT motorcycle_id, brand, model, variant, body_type, youtube_url
+                    FROM review_chunks
+                    WHERE motorcycle_id IS NOT NULL AND motorcycle_id != ''
+                    GROUP BY motorcycle_id
+                    ORDER BY brand ASC, model ASC
+                    """
+                ).fetchall()
+                for r in distinct:
+                    b = r["brand"] or "Unknown"
+                    m = r["model"] or "Model"
+                    skey = _spec_key(b, m)
+                    sp = spec_lookup.get(skey)
+                    if sp is None:
+                        for k, sv in spec_lookup.items():
+                            if k.startswith(f"{b.lower()}|") and (
+                                m.lower() in sv["model"].lower() or sv["model"].lower() in m.lower()
+                            ):
+                                skey = k
+                                sp = sv
+                                break
+                    yt_embed = _format_yt_embed(r["youtube_url"])
+                    img_url = img_lookup.get(_spec_key(b, m))
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO motorcycles (
+                            motorcycle_id, brand, model, variant, body_type,
+                            ex_showroom_price_inr, engine_cc, power_bhp, mileage_kmpl,
+                            youtube_url, image_url, spec_key
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            r["motorcycle_id"],
+                            b,
+                            m,
+                            r["variant"] or (sp["variant"] if sp else None),
+                            (sp["body_type"] if sp else None) or r["body_type"],
+                            sp["ex_showroom_price_inr"] if sp else None,
+                            sp["engine_cc"] if sp else None,
+                            sp["power_bhp"] if sp else None,
+                            sp["mileage_kmpl"] if sp else None,
+                            yt_embed,
+                            img_url,
+                            skey if sp else None,
+                        ),
+                    )
+
+    def load_all_specs(self) -> Dict[str, MotorcycleSpecs]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM motorcycle_specs").fetchall()
+        specs_map: Dict[str, MotorcycleSpecs] = {}
+        for r in rows:
+            brand = str(r["brand"])
+            model = str(r["model"])
+            specs_map[f"{brand.lower()}::{model.lower()}"] = MotorcycleSpecs(
+                brand=brand,
+                model=model,
+                variant=r["variant"],
+                body_type=r["body_type"],
+                segment_group=r["segment_group"],
+                ex_showroom_price_inr=r["ex_showroom_price_inr"],
+                engine_cc=r["engine_cc"],
+                power_bhp=r["power_bhp"],
+                torque_nm=r["torque_nm"],
+                mileage_kmpl=r["mileage_kmpl"],
+                top_speed_kmph=r["top_speed_kmph"],
+                transmission=r["transmission"],
+                kerb_weight_kg=r["kerb_weight_kg"],
+                seat_height_mm=r["seat_height_mm"],
+                ground_clearance_mm=r["ground_clearance_mm"],
+                abs_channels=r["abs_channels"],
+            )
+        return specs_map
+
+    def load_all_chunks(self) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM review_chunks ORDER BY rowid ASC").fetchall()
+        return [dict(r) for r in rows]
+
+    def upsert_spec(self, specs: MotorcycleSpecs) -> str:
+        key = _spec_key(specs.brand, specs.model)
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO motorcycle_specs (
+                    spec_key, brand, model, variant, body_type, segment_group,
+                    ex_showroom_price_inr, engine_cc, power_bhp, torque_nm, mileage_kmpl,
+                    top_speed_kmph, transmission, kerb_weight_kg, seat_height_mm,
+                    ground_clearance_mm, abs_channels
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    key,
+                    specs.brand,
+                    specs.model,
+                    specs.variant,
+                    specs.body_type,
+                    specs.segment_group,
+                    specs.ex_showroom_price_inr,
+                    specs.engine_cc,
+                    specs.power_bhp,
+                    specs.torque_nm,
+                    specs.mileage_kmpl,
+                    specs.top_speed_kmph,
+                    specs.transmission,
+                    specs.kerb_weight_kg,
+                    specs.seat_height_mm,
+                    specs.ground_clearance_mm,
+                    specs.abs_channels,
+                ),
+            )
+        return key
+
+    def upsert_chunk(self, rec: Dict[str, Any]) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO review_chunks (
+                    chunk_id, motorcycle_id, brand, model, variant, body_type,
+                    youtube_url, text
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    rec.get("chunk_id"),
+                    rec.get("motorcycle_id") or "",
+                    rec.get("brand"),
+                    rec.get("model"),
+                    rec.get("variant"),
+                    rec.get("body_type"),
+                    rec.get("youtube_url"),
+                    rec.get("text") or "",
+                ),
+            )
+
+    def upsert_motorcycle(self, moto: MotorcycleBrief, spec_key: Optional[str] = None) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO motorcycles (
+                    motorcycle_id, brand, model, variant, body_type,
+                    ex_showroom_price_inr, engine_cc, power_bhp, mileage_kmpl,
+                    youtube_url, image_url, spec_key, official_source_url, last_verified_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    moto.motorcycle_id,
+                    moto.brand or "Unknown",
+                    moto.model or "Model",
+                    moto.variant,
+                    moto.body_type,
+                    moto.ex_showroom_price_inr,
+                    moto.engine_cc,
+                    moto.power_bhp,
+                    moto.mileage_kmpl,
+                    moto.youtube_url,
+                    moto.image_url,
+                    spec_key,
+                    moto.official_source_url,
+                    moto.last_verified_at,
+                ),
+            )
+
+    def query_motorcycles(
+        self,
+        category: Optional[str] = None,
+        brand: Optional[str] = None,
+        max_price: Optional[float] = None,
+        search: Optional[str] = None,
+        specs_lookup=None,
+    ) -> List[MotorcycleBrief]:
+        clauses: List[str] = []
+        params: List[Any] = []
+        if category and category != "All":
+            clauses.append("LOWER(COALESCE(body_type, '')) LIKE ?")
+            params.append(f"%{category.lower()}%")
+        if brand and brand != "All":
+            clauses.append("LOWER(brand) = ?")
+            params.append(brand.lower())
+        if max_price is not None:
+            clauses.append("(ex_showroom_price_inr IS NULL OR ex_showroom_price_inr <= ?)")
+            params.append(max_price)
+        if search and search.strip():
+            q = f"%{search.strip().lower()}%"
+            clauses.append("(LOWER(brand) LIKE ? OR LOWER(model) LIKE ? OR LOWER(COALESCE(body_type, '')) LIKE ?)")
+            params.extend([q, q, q])
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT * FROM motorcycles {where_sql} ORDER BY brand ASC, model ASC"
+        with self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+
+        results: List[MotorcycleBrief] = []
+        for r in rows:
+            sp = specs_lookup(r["brand"], r["model"]) if specs_lookup else None
+            results.append(
+                MotorcycleBrief(
+                    motorcycle_id=r["motorcycle_id"],
+                    brand=r["brand"],
+                    model=r["model"],
+                    variant=r["variant"],
+                    body_type=r["body_type"],
+                    ex_showroom_price_inr=r["ex_showroom_price_inr"],
+                    engine_cc=r["engine_cc"],
+                    power_bhp=r["power_bhp"],
+                    mileage_kmpl=r["mileage_kmpl"],
+                    youtube_url=r["youtube_url"],
+                    image_url=r["image_url"],
+                    official_source_url=r["official_source_url"],
+                    last_verified_at=r["last_verified_at"],
+                    specs=sp,
+                )
+            )
+        return results
+
+    def load_image_cache(self) -> Dict[str, Dict[str, str]]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT cache_key, image_url, source, updated_at FROM image_cache").fetchall()
+        return {
+            r["cache_key"]: {
+                "image_url": r["image_url"],
+                "source": r["source"],
+                "updated_at": r["updated_at"],
+            }
+            for r in rows
+        }
+
+    def upsert_image_cache(self, brand: str, model: str, entry: Dict[str, str]) -> None:
+        key = _spec_key(brand, model)
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO image_cache (cache_key, brand, model, image_url, source, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    key,
+                    brand.strip(),
+                    model.strip(),
+                    entry["image_url"],
+                    entry.get("source", "bikewale"),
+                    entry.get("updated_at", datetime.now(timezone.utc).isoformat()),
+                ),
+            )
+            conn.execute(
+                "UPDATE motorcycles SET image_url = ? WHERE LOWER(brand) = ? AND LOWER(model) = ?",
+                (entry["image_url"], brand.strip().lower(), model.strip().lower()),
+            )
+
+    def load_discoveries(self) -> List[LaunchDiscoveryItem]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM launch_discoveries ORDER BY discovered_at DESC").fetchall()
+        return [
+            LaunchDiscoveryItem(
+                discovery_id=r["discovery_id"],
+                brand=r["brand"],
+                model=r["model"],
+                variant=r["variant"],
+                body_type=r["body_type"],
+                ex_showroom_price_inr=r["ex_showroom_price_inr"],
+                engine_cc=r["engine_cc"],
+                power_bhp=r["power_bhp"],
+                abs_channels=r["abs_channels"],
+                oem_url=r["oem_url"],
+                diff_summary=r["diff_summary"],
+                verification_status=r["verification_status"],
+                agent_source=r["agent_source"],
+                discovered_at=r["discovered_at"],
+            )
+            for r in rows
+        ]
+
+    def save_discovery(self, item: LaunchDiscoveryItem) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO launch_discoveries (
+                    discovery_id, brand, model, variant, body_type,
+                    ex_showroom_price_inr, engine_cc, power_bhp, abs_channels,
+                    oem_url, diff_summary, verification_status, agent_source,
+                    discovered_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    item.discovery_id,
+                    item.brand,
+                    item.model,
+                    item.variant,
+                    item.body_type,
+                    item.ex_showroom_price_inr,
+                    item.engine_cc,
+                    item.power_bhp,
+                    item.abs_channels,
+                    item.oem_url,
+                    item.diff_summary,
+                    item.verification_status,
+                    item.agent_source,
+                    item.discovered_at,
+                ),
+            )
+
+    def get_metadata(self, key: str) -> Optional[str]:
+        with self._connect() as conn:
+            row = conn.execute("SELECT value FROM app_metadata WHERE key = ?", (key,)).fetchone()
+        return row["value"] if row else None
+
+    def set_metadata(self, key: str, value: str) -> None:
+        with self._connect() as conn:
+            conn.execute("INSERT OR REPLACE INTO app_metadata (key, value) VALUES (?, ?)", (key, value))
+
+    def get_stats(self) -> Dict[str, Any]:
+        with self._connect() as conn:
+            return {
+                "engine": "sqlite",
+                "path": "data/motorag.db",
+                "specs_count": self._count(conn, "motorcycle_specs"),
+                "motorcycles_count": self._count(conn, "motorcycles"),
+                "chunks_count": self._count(conn, "review_chunks"),
+                "image_cache_count": self._count(conn, "image_cache"),
+            }
+
+
+sqlite_repo = SQLiteMotoRepository()

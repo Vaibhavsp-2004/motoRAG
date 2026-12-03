@@ -1,7 +1,6 @@
-import fs from 'fs';
-import path from 'path';
 import net from 'net';
 import { GoogleGenAI, Type } from '@google/genai';
+import { loadAgentStateSql, saveAgentStateSql } from './sqlite.ts';
 
 export interface LaunchDiscoveryItem {
   discovery_id: string;
@@ -166,8 +165,6 @@ export function calculateOnRoadCost(input: OnRoadEstimateInput): OnRoadEstimateR
   };
 }
 
-const STATE_FILE = path.resolve(process.cwd(), 'data', 'agent_state.json');
-
 export interface PersistedAgentState {
   last_run_at: string | null;
   discoveries: LaunchDiscoveryItem[];
@@ -176,29 +173,17 @@ export interface PersistedAgentState {
 
 export function loadAgentState(): PersistedAgentState {
   try {
-    if (fs.existsSync(STATE_FILE)) {
-      const parsed = JSON.parse(fs.readFileSync(STATE_FILE, 'utf-8'));
-      return {
-        last_run_at: parsed.last_run_at || null,
-        discoveries: Array.isArray(parsed.discoveries) ? parsed.discoveries : [],
-        runs: Array.isArray(parsed.runs) ? parsed.runs : [],
-      };
-    }
+    return loadAgentStateSql();
   } catch {
-    // ignore corrupt state
+    return { last_run_at: null, discoveries: [], runs: [] };
   }
-  return { last_run_at: null, discoveries: [], runs: [] };
 }
 
 export function saveAgentState(state: PersistedAgentState): void {
   try {
-    const dir = path.dirname(STATE_FILE);
-    if (!fs.existsSync(dir)) {
-      fs.mkdirSync(dir, { recursive: true });
-    }
-    fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2), 'utf-8');
+    saveAgentStateSql(state);
   } catch {
-    // non-fatal if filesystem is read-only
+    // non-fatal
   }
 }
 
