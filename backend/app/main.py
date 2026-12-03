@@ -469,6 +469,7 @@ async def run_benchmarks() -> BenchmarkRunResponse:
 
 # --- Production SPA Frontend Serving (Single-Server Render Deployment) ---
 _dist_path = Path(settings.dist_dir)
+_public_path = Path(__file__).resolve().parents[2] / "public"
 _assets_path = _dist_path / "assets"
 if _assets_path.is_dir():
     app.mount("/assets", StaticFiles(directory=str(_assets_path)), name="spa-assets")
@@ -476,9 +477,28 @@ if _assets_path.is_dir():
 
 @app.get("/favicon.ico", include_in_schema=False)
 async def favicon_ico():
-    logo_icon = _dist_path / "assets" / "aistudio" / "motorag_final_logo_9ee9859d.png"
-    if logo_icon.is_file():
-        return FileResponse(str(logo_icon), media_type="image/png")
+    for candidate in (
+        _dist_path / "favicon.ico",
+        _public_path / "favicon.ico",
+    ):
+        if candidate.is_file():
+            return FileResponse(
+                str(candidate),
+                media_type="image/x-icon",
+                headers={"Cache-Control": "public, max-age=3600"},
+            )
+    for png_candidate in (
+        _dist_path / "favicon-32x32.png",
+        _public_path / "favicon-32x32.png",
+        _dist_path / "assets" / "aistudio" / "motorag_final_logo_9ee9859d.png",
+        _public_path / "assets" / "aistudio" / "motorag_final_logo_9ee9859d.png",
+    ):
+        if png_candidate.is_file():
+            return FileResponse(
+                str(png_candidate),
+                media_type="image/png",
+                headers={"Cache-Control": "public, max-age=3600"},
+            )
     return JSONResponse({"error": "Not found"}, status_code=404)
 
 
@@ -487,9 +507,11 @@ async def serve_spa(full_path: str):
     if full_path.startswith("api/"):
         return JSONResponse({"error": "Not found"}, status_code=404)
 
-    candidate = (_dist_path / full_path).resolve() if full_path else None
-    if candidate and candidate.is_file() and str(candidate).startswith(str(_dist_path.resolve())):
-        return FileResponse(str(candidate))
+    if full_path:
+        for root_dir in (_dist_path, _public_path):
+            candidate = (root_dir / full_path).resolve()
+            if candidate.is_file() and str(candidate).startswith(str(root_dir.resolve())):
+                return FileResponse(str(candidate))
 
     index_html = _dist_path / "index.html"
     if index_html.is_file():
