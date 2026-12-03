@@ -19,7 +19,7 @@ interface AuthContextValue {
   isAdmin: boolean;
   authError: string | null;
   clearAuthError: () => void;
-  getIdToken: () => Promise<string | null>;
+  getIdToken: (forceRefresh?: boolean) => Promise<string | null>;
   signInWithGoogle: () => Promise<void>;
   logout: () => Promise<void>;
 }
@@ -124,9 +124,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     await signOut(auth);
   };
 
-  const getIdToken = async (): Promise<string | null> => {
+  const getIdToken = async (forceRefresh = false): Promise<string | null> => {
     if (!auth.currentUser) return null;
-    return auth.currentUser.getIdToken();
+    return auth.currentUser.getIdToken(forceRefresh);
   };
 
   const clearAuthError = () => setAuthError(null);

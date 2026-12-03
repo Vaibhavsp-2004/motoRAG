@@ -22,6 +22,8 @@ from .rag import HybridMotoStore, format_youtube_embed
 from .schemas import (
     AskRequest,
     AskResponse,
+    BatchVariantResearchRequest,
+    BatchVariantResearchResponse,
     BenchmarkRunResponse,
     CompareAnalyzeRequest,
     CompareAnalyzeResponse,
@@ -32,6 +34,8 @@ from .schemas import (
     OnRoadEstimateResponse,
     RecommendRequest,
     RecommendResponse,
+    VariantResearchRequest,
+    VariantResearchResponse,
 )
 from .scheduler import DailyDiscoveryScheduler
 from .security import require_admin_user
@@ -271,9 +275,12 @@ async def motorcycle_detail(motorcycle_id: str) -> Dict[str, Any]:
             img_url = live_resolved["image_url"]
             bike.image_url = img_url
 
+    variants = sqlite_repo.get_variants(motorcycle_id, bike.brand, bike.model)
     payload = bike.model_dump()
     payload["image_url"] = img_url
     payload["chunks"] = chunks
+    payload["variants"] = [v.model_dump() for v in variants]
+    payload["variant_count"] = len(variants)
     return payload
 
 
@@ -386,6 +393,15 @@ async def apply_launch(
     result = orchestrator.apply_discovery(discovery_id)
     if not result:
         raise HTTPException(status_code=404, detail="Launch discovery not found")
+    item = result.get("item")
+    if item and getattr(item, "brand", None) and getattr(item, "model", None):
+        async def _enrich_variants_bg(b: str, m: str) -> None:
+            try:
+                await orchestrator.research_variants(brand=b, model=m, force_refresh=False)
+            except Exception:
+                pass
+
+        asyncio.create_task(_enrich_variants_bg(str(item.brand), str(item.model)))
     return result
 
 
@@ -405,6 +421,32 @@ async def trigger_watchdog(
     _admin: Dict[str, Any] = Depends(require_admin_user),
 ) -> DiscoveryRunResponse:
     return await orchestrator.run_price_watchdog()
+
+
+@app.post("/api/agent/variants/research", response_model=VariantResearchResponse)
+async def research_variants_endpoint(req: VariantResearchRequest) -> VariantResearchResponse:
+    try:
+        return await orchestrator.research_variants(
+            motorcycle_id=req.motorcycle_id,
+            brand=req.brand,
+            model=req.model,
+            force_refresh=req.force_refresh,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Variant research failed: {exc}") from exc
+
+
+@app.post("/api/agent/variants/batch", response_model=BatchVariantResearchResponse)
+async def batch_research_variants_endpoint(
+    req: BatchVariantResearchRequest,
+    _admin: Dict[str, Any] = Depends(require_admin_user),
+) -> BatchVariantResearchResponse:
+    return await orchestrator.research_variants_batch(
+        limit=req.limit,
+        force_refresh=req.force_refresh,
+    )
 
 
 @app.post("/api/compare/analyze", response_model=CompareAnalyzeResponse)

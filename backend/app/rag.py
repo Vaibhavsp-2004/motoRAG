@@ -338,7 +338,11 @@ class HybridMotoStore:
 
         self._rebuild_bm25_and_catalog()
 
-    def _rebuild_bm25_and_catalog(self) -> None:
+    def _specs_dict_for(self, brand: Optional[str], model: Optional[str]) -> Dict[str, Any]:
+        sp = self.find_specs(brand, model)
+        return sp.model_dump() if sp else {}
+
+    def _rebuild_bm25_and_catalog(self, rebuild_vectors: bool = True) -> None:
         self.doc_lengths = []
         self.df = {}
         self.inverted = {}
@@ -381,10 +385,8 @@ class HybridMotoStore:
                     specs=specs,
                 )
         self.motorcycles = sorted(seen.values(), key=lambda m: (m.brand or "", m.model or ""))
-        independent_vector_engine.build(
-            self.chunks,
-            lambda b, m: (sp.model_dump() if (sp := self.find_specs(b, m)) else {}),
-        )
+        if rebuild_vectors:
+            independent_vector_engine.build(self.chunks, self._specs_dict_for)
 
     def find_specs(self, brand: Optional[str], model: Optional[str]) -> Optional[MotorcycleSpecs]:
         if not brand or not model:
@@ -411,6 +413,7 @@ class HybridMotoStore:
         key = f"{specs.brand.lower()}::{specs.model.lower()}"
         self.specs_map[key] = specs
         added_chunks = 0
+        touched_recs: List[Dict[str, Any]] = []
 
         for idx, snippet in enumerate(review_snippets):
             cid = f"{motorcycle_id}_agent_{idx + 1}"
@@ -427,10 +430,15 @@ class HybridMotoStore:
             if cid not in self.chunks_by_id:
                 self.chunks.append(rec)
                 self.chunks_by_id[cid] = rec
-                sqlite_repo.upsert_chunk(rec)
                 added_chunks += 1
+            else:
+                self.chunks_by_id[cid].update(rec)
+            sqlite_repo.upsert_chunk(rec)
+            touched_recs.append(self.chunks_by_id[cid])
 
-        self._rebuild_bm25_and_catalog()
+        self._rebuild_bm25_and_catalog(rebuild_vectors=False)
+        if touched_recs:
+            independent_vector_engine.upsert_records(touched_recs, self._specs_dict_for)
         for m in self.motorcycles:
             if m.motorcycle_id == motorcycle_id:
                 m.official_source_url = oem_url
@@ -444,6 +452,44 @@ class HybridMotoStore:
                 self._last_error = str(exc)
         self.query_cache.invalidate_all()
         return added_chunks
+
+    def upsert_variant_summary_chunk(
+        self,
+        motorcycle_id: Optional[str],
+        brand: str,
+        model: str,
+        summary_text: str,
+    ) -> None:
+        """Index synthesized variant & feature-difference knowledge into SQLite, BM25, 1024d engine & Pinecone."""
+        safe_mid = motorcycle_id or f"{brand.lower().replace(' ', '_')}_{model.lower().replace(' ', '_')}"
+        cid = f"{safe_mid}_variants_summary"
+        specs = self.find_specs(brand, model)
+        rec = {
+            "chunk_id": cid,
+            "motorcycle_id": safe_mid,
+            "brand": brand,
+            "model": model,
+            "variant": "All Variants Comparison",
+            "body_type": (specs.body_type if specs else None) or "Motorcycle",
+            "youtube_url": "",
+            "text": summary_text,
+        }
+        if cid not in self.chunks_by_id:
+            self.chunks.append(rec)
+            self.chunks_by_id[cid] = rec
+        else:
+            self.chunks_by_id[cid].update(rec)
+
+        sqlite_repo.upsert_chunk(rec)
+        self._rebuild_bm25_and_catalog(rebuild_vectors=False)
+        independent_vector_engine.upsert_records([self.chunks_by_id[cid]], self._specs_dict_for)
+
+        if self.pinecone_active and specs:
+            try:
+                self._upsert_pinecone_chunks(f"{safe_mid}_variants", specs, [summary_text])
+            except Exception as exc:
+                self._last_error = str(exc)
+        self.query_cache.invalidate_all()
 
     def _embed_text(self, text: str, specs: Optional[MotorcycleSpecs] = None) -> List[float]:
         key = f"{text}::{specs.brand}|{specs.model}" if specs else text

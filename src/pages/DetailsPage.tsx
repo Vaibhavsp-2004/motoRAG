@@ -6,7 +6,9 @@ import { useAuth } from '../context/AuthContext';
 import {
   getMotorcycleDetail,
   getChunkDetails,
+  researchMotorcycleVariants,
   type MotorcycleBrief,
+  type MotorcycleVariant,
   type Source,
 } from '../services/api';
 import { getMotorcycleImage, handleMotorcycleImageError } from '../utils/motorcycleImages';
@@ -26,6 +28,9 @@ import {
   Bookmark,
   Youtube,
   Sparkles,
+  Layers,
+  RefreshCw,
+  ExternalLink,
 } from 'lucide-react';
 
 export const DetailsPage = () => {
@@ -37,12 +42,22 @@ export const DetailsPage = () => {
   const [chunkSource, setChunkSource] = useState<Source | null>(null);
   const [loading, setLoading] = useState(true);
 
+  const [variants, setVariants] = useState<MotorcycleVariant[]>([]);
+  const [selectedVariantId, setSelectedVariantId] = useState<string | null>(null);
+  const [variantSummary, setVariantSummary] = useState<string>('');
+  const [researchingVariants, setResearchingVariants] = useState(false);
+  const [variantError, setVariantError] = useState<string>('');
+
   const [isSaved, setIsSaved] = useState(false);
   const [isComparing, setIsComparing] = useState(false);
 
   useEffect(() => {
     if (!id) return;
     setLoading(true);
+    setVariants([]);
+    setSelectedVariantId(null);
+    setVariantSummary('');
+    setVariantError('');
 
     const checkSaved = () => {
       try {
@@ -59,6 +74,11 @@ export const DetailsPage = () => {
     getMotorcycleDetail(id).then((data) => {
       if (data) {
         setBike(data);
+        if (Array.isArray(data.variants) && data.variants.length > 0) {
+          setVariants(data.variants);
+          const reviewed = data.variants.find((v) => v.is_reviewed_variant);
+          setSelectedVariantId((reviewed || data.variants[0]).variant_id);
+        }
         setLoading(false);
       } else {
         getChunkDetails(id).then((src) => {
@@ -66,7 +86,14 @@ export const DetailsPage = () => {
             setChunkSource(src);
             if (src.motorcycle_id) {
               getMotorcycleDetail(src.motorcycle_id).then((m) => {
-                if (m) setBike(m);
+                if (m) {
+                  setBike(m);
+                  if (Array.isArray(m.variants) && m.variants.length > 0) {
+                    setVariants(m.variants);
+                    const reviewed = m.variants.find((v) => v.is_reviewed_variant);
+                    setSelectedVariantId((reviewed || m.variants[0]).variant_id);
+                  }
+                }
               });
             }
           }
@@ -75,6 +102,33 @@ export const DetailsPage = () => {
       }
     });
   }, [id]);
+
+  const handleResearchVariants = async (forceRefresh = false) => {
+    if (researchingVariants) return;
+    const b = bike?.brand || chunkSource?.brand;
+    const m = bike?.model || chunkSource?.model;
+    if (!b || !m) return;
+    setResearchingVariants(true);
+    setVariantError('');
+    try {
+      const res = await researchMotorcycleVariants({
+        motorcycle_id: bike?.motorcycle_id || chunkSource?.motorcycle_id || id,
+        brand: b,
+        model: m,
+        force_refresh: forceRefresh,
+      });
+      setVariants(res.variants || []);
+      setVariantSummary(res.variant_summary || '');
+      if (res.variants?.length) {
+        const reviewed = res.variants.find((v) => v.is_reviewed_variant);
+        setSelectedVariantId((reviewed || res.variants[0]).variant_id);
+      }
+    } catch (err: any) {
+      setVariantError(err?.message || 'Unable to fetch variants right now.');
+    } finally {
+      setResearchingVariants(false);
+    }
+  };
 
   const toggleSave = async () => {
     if (!id) return;
@@ -142,6 +196,11 @@ export const DetailsPage = () => {
   const brand = bike?.brand || chunkSource?.brand || 'Motorcycle';
   const model = bike?.model || chunkSource?.model || 'Model';
   const variant = bike?.variant || chunkSource?.variant;
+  const selectedVariant = variants.find((v) => v.variant_id === selectedVariantId) || null;
+  const effectivePriceInr =
+    selectedVariant?.ex_showroom_price_inr ||
+    specs?.ex_showroom_price_inr ||
+    bike?.ex_showroom_price_inr;
   const youtubeUrl =
     bike?.youtube_url ||
     (bike?.chunks && bike.chunks[0]?.youtube_url) ||
@@ -302,6 +361,171 @@ export const DetailsPage = () => {
           </div>
         </div>
 
+        {/* All Variants & Feature Differences Section */}
+        <section className="bg-[#12141B] border border-[#242836] rounded-2xl p-6 sm:p-8 shadow-xl">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-5 mb-5 border-b border-[#202430]">
+            <div>
+              <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-widest text-[#D4AF37] mb-1">
+                <Layers className="w-4 h-4" />
+                <span>All Available Variants &amp; Trim Differences</span>
+              </div>
+              <h2 className="text-xl font-bold text-white">
+                {brand} {model} Variant Lineup
+              </h2>
+              <p className="text-xs text-[#9CA3AF] mt-1">
+                {variant
+                  ? `Our indexed road test video covers the ${variant} trim. Inspect all sold variants below to compare pricing and hardware upgrades.`
+                  : `Compare every available trim of the ${brand} ${model} with feature differences vs the base model.`}
+              </p>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              {variants.length === 0 ? (
+                <button
+                  type="button"
+                  onClick={() => handleResearchVariants(false)}
+                  disabled={researchingVariants}
+                  className="gold-cta px-4 py-2.5 rounded-xl text-xs font-bold uppercase tracking-wider flex items-center gap-2 disabled:opacity-60"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>{researchingVariants ? 'Researching Variants...' : 'Research All Variants'}</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => handleResearchVariants(true)}
+                  disabled={researchingVariants}
+                  className="px-3.5 py-2 rounded-xl text-xs font-semibold bg-[#181B24] hover:bg-[#222736] border border-[#2B3040] text-[#F3D97D] flex items-center gap-1.5 disabled:opacity-60"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${researchingVariants ? 'animate-spin' : ''}`} />
+                  <span>{researchingVariants ? 'Refreshing...' : 'Refresh Variants'}</span>
+                </button>
+              )}
+              {variants[0]?.oem_url && (
+                <a
+                  href={variants[0].oem_url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-xs font-semibold text-[#D4AF37] hover:text-[#FFF3C4] inline-flex items-center gap-1"
+                >
+                  <span>OEM Source</span>
+                  <ExternalLink className="w-3 h-3" />
+                </a>
+              )}
+            </div>
+          </div>
+
+          {variantError && (
+            <div className="mb-4 px-4 py-2.5 rounded-xl bg-rose-500/10 border border-rose-500/30 text-xs text-rose-300">
+              {variantError}
+            </div>
+          )}
+
+          {variantSummary && (
+            <p className="text-xs text-[#D1D5DB] mb-4 bg-[#161923] border border-[#242836] rounded-xl px-4 py-3">
+              {variantSummary}
+            </p>
+          )}
+
+          {variants.length > 0 ? (
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+              {variants.map((v) => {
+                const isSelected = selectedVariant?.variant_id === v.variant_id;
+                return (
+                  <button
+                    key={v.variant_id}
+                    type="button"
+                    onClick={() => setSelectedVariantId(v.variant_id)}
+                    className={`text-left rounded-xl p-4 border transition-all flex flex-col justify-between ${
+                      isSelected
+                        ? 'bg-[#171B26] border-[#D4AF37] shadow-lg shadow-[#D4AF37]/5'
+                        : 'bg-[#161923] border-[#252A38] hover:border-[#3A4156]'
+                    }`}
+                  >
+                    <div>
+                      <div className="flex items-start justify-between gap-2 mb-2">
+                        <div className="font-bold text-sm text-white">{v.variant_name}</div>
+                        <div className="flex flex-wrap gap-1 justify-end">
+                          {v.is_base && (
+                            <span className="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-[#1E2330] text-[#9CA3AF] border border-[#2D3344]">
+                              Base
+                            </span>
+                          )}
+                          {v.is_reviewed_variant && (
+                            <span className="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
+                              Video Trim
+                            </span>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="flex items-baseline gap-2 mb-3">
+                        <span className="text-lg font-extrabold font-mono text-[#F3D97D]">
+                          {v.ex_showroom_price_inr
+                            ? `₹${v.ex_showroom_price_inr.toLocaleString('en-IN')}`
+                            : 'N/A'}
+                        </span>
+                        {typeof v.price_delta_inr === 'number' && v.price_delta_inr > 0 && (
+                          <span className="text-[11px] font-mono text-emerald-400">
+                            +₹{v.price_delta_inr.toLocaleString('en-IN')} vs base
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-1.5 text-[11px] text-[#9CA3AF] mb-3">
+                        {v.abs_channels && (
+                          <div className="bg-[#11131B] px-2 py-1 rounded border border-[#222634] truncate">
+                            ABS: <span className="text-white">{v.abs_channels}</span>
+                          </div>
+                        )}
+                        {v.wheel_type && (
+                          <div className="bg-[#11131B] px-2 py-1 rounded border border-[#222634] truncate">
+                            {v.wheel_type}
+                          </div>
+                        )}
+                        {v.instrument_cluster && (
+                          <div className="col-span-2 bg-[#11131B] px-2 py-1 rounded border border-[#222634] truncate">
+                            Cluster: <span className="text-white">{v.instrument_cluster}</span>
+                          </div>
+                        )}
+                      </div>
+
+                      {(v.diff_from_base.length > 0 || v.key_features.length > 0) && (
+                        <div className="pt-2.5 border-t border-[#222736]">
+                          <div className="text-[10px] font-semibold uppercase tracking-wider text-[#D4AF37] mb-1.5">
+                            {v.diff_from_base.length > 0 ? 'Difference vs Base' : 'Key Features'}
+                          </div>
+                          <ul className="space-y-1 text-[11px] text-[#D1D5DB]">
+                            {(v.diff_from_base.length > 0 ? v.diff_from_base : v.key_features)
+                              .slice(0, 5)
+                              .map((feat, idx) => (
+                                <li key={idx} className="flex items-start gap-1.5">
+                                  <Check className="w-3 h-3 text-emerald-400 shrink-0 mt-0.5" />
+                                  <span>{feat}</span>
+                                </li>
+                              ))}
+                          </ul>
+                        </div>
+                      )}
+                    </div>
+
+                    {v.colors.length > 0 && (
+                      <div className="mt-3 pt-2 border-t border-[#222736] text-[10px] text-[#9CA3AF] truncate">
+                        Colors: <span className="text-[#D1D5DB]">{v.colors.slice(0, 4).join(', ')}</span>
+                      </div>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="rounded-xl border border-dashed border-[#2A2F3E] bg-[#0E1016] p-5 text-xs text-[#9CA3AF]">
+              Only the <strong className="text-white">{variant || 'primary'}</strong> trim specs are currently indexed. Click{' '}
+              <strong className="text-[#F3D97D]">Research All Variants</strong> above to pull all trims and feature differences.
+            </div>
+          )}
+        </section>
+
         {/* Video & Features 2-Column Split */}
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
           <section className="bg-[#12141B] border border-[#242836] rounded-2xl p-6 shadow-xl flex flex-col justify-between">
@@ -426,8 +650,8 @@ export const DetailsPage = () => {
         {/* On-Road Price & Running Cost Calculator */}
         <OnRoadCalculator
           brand={brand}
-          model={model}
-          exShowroomPriceInr={specs?.ex_showroom_price_inr || bike?.ex_showroom_price_inr}
+          model={selectedVariant ? `${model} (${selectedVariant.variant_name})` : model}
+          exShowroomPriceInr={effectivePriceInr}
           engineCc={specs?.engine_cc || bike?.engine_cc}
           mileageKmpl={specs?.mileage_kmpl || bike?.mileage_kmpl}
         />

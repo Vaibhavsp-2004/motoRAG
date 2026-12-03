@@ -84,6 +84,48 @@ export interface AskResponse {
   suggested_followups?: string[];
 }
 
+export interface MotorcycleVariant {
+  variant_id: string;
+  motorcycle_id?: string;
+  brand: string;
+  model: string;
+  variant_name: string;
+  ex_showroom_price_inr?: number;
+  price_delta_inr?: number;
+  is_base: boolean;
+  is_reviewed_variant: boolean;
+  abs_channels?: string;
+  braking_front?: string;
+  braking_rear?: string;
+  wheel_type?: string;
+  instrument_cluster?: string;
+  key_features: string[];
+  diff_from_base: string[];
+  colors: string[];
+  oem_url?: string;
+  source_type: string;
+  verified_at?: string;
+}
+
+export interface VariantResearchResponse {
+  motorcycle_id?: string;
+  brand: string;
+  model: string;
+  reviewed_variant?: string;
+  variants: MotorcycleVariant[];
+  variant_summary: string;
+  source_type: string;
+  cached: boolean;
+  verified_at: string;
+}
+
+export interface BatchVariantResearchResponse {
+  run_id: string;
+  researched_count: number;
+  total_variants_found: number;
+  results: VariantResearchResponse[];
+}
+
 export interface MotorcycleBrief {
   motorcycle_id: string;
   brand?: string;
@@ -99,6 +141,8 @@ export interface MotorcycleBrief {
   snippet?: string;
   specs?: MotorcycleSpecs;
   chunks?: { chunk_id: string; text: string; youtube_url?: string }[];
+  variants?: MotorcycleVariant[];
+  variant_count?: number;
 }
 
 export const EXPANDED_FALLBACK_CATALOG: MotorcycleBrief[] = [
@@ -2047,7 +2091,7 @@ export const triggerAgentDiscovery = async (
   );
   if (!resp.ok) {
     const errData = await resp.json().catch(() => ({}));
-    throw new Error(errData.error || `Discovery trigger failed (${resp.status})`);
+    throw new Error(errData.detail || errData.error || `Discovery trigger failed (${resp.status})`);
   }
   return resp.json();
 };
@@ -2059,7 +2103,7 @@ export const applyLaunchDiscovery = async (id: string, idToken: string) => {
   });
   if (!resp.ok) {
     const errData = await resp.json().catch(() => ({}));
-    throw new Error(errData.error || 'Failed to apply discovery');
+    throw new Error(errData.detail || errData.error || `Failed to apply discovery (${resp.status})`);
   }
   return resp.json();
 };
@@ -2071,7 +2115,44 @@ export const rejectLaunchDiscovery = async (id: string, idToken: string) => {
   });
   if (!resp.ok) {
     const errData = await resp.json().catch(() => ({}));
-    throw new Error(errData.error || 'Failed to reject discovery');
+    throw new Error(errData.detail || errData.error || `Failed to dismiss discovery (${resp.status})`);
+  }
+  return resp.json();
+};
+
+export const researchMotorcycleVariants = async (payload: {
+  motorcycle_id?: string;
+  brand?: string;
+  model?: string;
+  force_refresh?: boolean;
+}): Promise<VariantResearchResponse> => {
+  const resp = await fetch(`${API_BASE}/api/agent/variants/research`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) {
+    const errData = await resp.json().catch(() => ({}));
+    throw new Error(errData.detail || errData.error || `Variant research failed (${resp.status})`);
+  }
+  return resp.json();
+};
+
+export const batchResearchVariants = async (
+  idToken: string,
+  payload: { limit?: number; force_refresh?: boolean } = {}
+): Promise<BatchVariantResearchResponse> => {
+  const resp = await fetch(`${API_BASE}/api/agent/variants/batch`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) {
+    const errData = await resp.json().catch(() => ({}));
+    throw new Error(errData.detail || errData.error || `Batch variant research failed (${resp.status})`);
   }
   return resp.json();
 };

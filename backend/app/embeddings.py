@@ -97,6 +97,25 @@ class IndependentVectorEngine:
     def __init__(self) -> None:
         self._records: List[Dict[str, Any]] = []
         self._vectors: List[List[float]] = []
+        self._id_to_pos: Dict[str, int] = {}
+
+    def _embed_chunk_record(
+        self,
+        rec: Dict[str, Any],
+        find_specs_dict: Callable[[Optional[str], Optional[str]], Dict[str, Any]],
+    ) -> List[float]:
+        specs = find_specs_dict(rec.get("brand"), rec.get("model"))
+        doc_txt = (
+            f"{rec.get('brand', '')} {rec.get('model', '')} {rec.get('variant', '')} "
+            f"{specs.get('body_type') or rec.get('body_type', '')} {rec.get('text', '')}"
+        )
+        merged_specs = {
+            **specs,
+            "brand": rec.get("brand") or specs.get("brand"),
+            "model": rec.get("model") or specs.get("model"),
+            "body_type": specs.get("body_type") or rec.get("body_type"),
+        }
+        return self.embed_text(doc_txt, merged_specs)
 
     def embed_text(self, text: str, specs: Optional[Dict[str, Any]] = None) -> List[float]:
         vec = [0.0] * VECTOR_DIMENSION
@@ -195,18 +214,33 @@ class IndependentVectorEngine:
         chunks: List[Dict[str, Any]],
         find_specs_dict: Callable[[Optional[str], Optional[str]], Dict[str, Any]],
     ) -> None:
-        self._records = chunks
+        self._records = list(chunks)
         self._vectors = []
-        for rec in chunks:
-            specs = find_specs_dict(rec.get("brand"), rec.get("model"))
-            doc_txt = f"{rec.get('brand', '')} {rec.get('model', '')} {rec.get('variant', '')} {specs.get('body_type') or rec.get('body_type', '')} {rec.get('text', '')}"
-            merged_specs = {
-                **specs,
-                "brand": rec.get("brand") or specs.get("brand"),
-                "model": rec.get("model") or specs.get("model"),
-                "body_type": specs.get("body_type") or rec.get("body_type"),
-            }
-            self._vectors.append(self.embed_text(doc_txt, merged_specs))
+        self._id_to_pos = {}
+        for idx, rec in enumerate(self._records):
+            cid = str(rec.get("chunk_id") or "")
+            if cid:
+                self._id_to_pos[cid] = idx
+            self._vectors.append(self._embed_chunk_record(rec, find_specs_dict))
+
+    def upsert_records(
+        self,
+        records: List[Dict[str, Any]],
+        find_specs_dict: Callable[[Optional[str], Optional[str]], Dict[str, Any]],
+    ) -> None:
+        for rec in records:
+            vec = self._embed_chunk_record(rec, find_specs_dict)
+            cid = str(rec.get("chunk_id") or "")
+            if cid and cid in self._id_to_pos:
+                pos = self._id_to_pos[cid]
+                self._records[pos] = rec
+                self._vectors[pos] = vec
+            else:
+                pos = len(self._records)
+                self._records.append(rec)
+                self._vectors.append(vec)
+                if cid:
+                    self._id_to_pos[cid] = pos
 
     def search_similar(
         self,

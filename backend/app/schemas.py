@@ -43,6 +43,60 @@ class Source(BaseModel):
     specs: Optional[MotorcycleSpecs] = None
 
 
+class MotorcycleVariant(BaseModel):
+    variant_id: str
+    motorcycle_id: Optional[str] = None
+    brand: str
+    model: str
+    variant_name: str
+    ex_showroom_price_inr: Optional[float] = None
+    price_delta_inr: Optional[float] = None
+    is_base: bool = False
+    is_reviewed_variant: bool = False
+    abs_channels: Optional[str] = None
+    braking_front: Optional[str] = None
+    braking_rear: Optional[str] = None
+    wheel_type: Optional[str] = None
+    instrument_cluster: Optional[str] = None
+    key_features: List[str] = Field(default_factory=list)
+    diff_from_base: List[str] = Field(default_factory=list)
+    colors: List[str] = Field(default_factory=list)
+    oem_url: Optional[str] = None
+    source_type: str = "gemini_search"
+    verified_at: Optional[str] = None
+
+
+class VariantResearchRequest(BaseModel):
+    motorcycle_id: Optional[str] = None
+    brand: Optional[str] = None
+    model: Optional[str] = None
+    force_refresh: bool = False
+
+
+class VariantResearchResponse(BaseModel):
+    motorcycle_id: Optional[str] = None
+    brand: str
+    model: str
+    reviewed_variant: Optional[str] = None
+    variants: List[MotorcycleVariant] = Field(default_factory=list)
+    variant_summary: str
+    source_type: str
+    cached: bool = False
+    verified_at: str
+
+
+class BatchVariantResearchRequest(BaseModel):
+    limit: int = Field(default=6, ge=1, le=20)
+    force_refresh: bool = False
+
+
+class BatchVariantResearchResponse(BaseModel):
+    run_id: str
+    researched_count: int
+    total_variants_found: int
+    results: List[VariantResearchResponse] = Field(default_factory=list)
+
+
 class MotorcycleBrief(BaseModel):
     motorcycle_id: str
     brand: Optional[str] = None
@@ -58,6 +112,8 @@ class MotorcycleBrief(BaseModel):
     official_source_url: Optional[str] = None
     last_verified_at: Optional[str] = None
     specs: Optional[MotorcycleSpecs] = None
+    variants: List[MotorcycleVariant] = Field(default_factory=list)
+    variant_count: Optional[int] = None
 
 
 class EmbeddingSimilarityRequest(BaseModel):

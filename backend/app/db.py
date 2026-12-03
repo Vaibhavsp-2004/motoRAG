@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from .config import settings
-from .schemas import LaunchDiscoveryItem, MotorcycleBrief, MotorcycleSpecs
+from .schemas import LaunchDiscoveryItem, MotorcycleBrief, MotorcycleSpecs, MotorcycleVariant
 
 
 def _safe_float(val: Any) -> Optional[float]:
@@ -172,6 +172,31 @@ class SQLiteMotoRepository:
                     discovered_count INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS motorcycle_variants (
+                    variant_id TEXT PRIMARY KEY,
+                    motorcycle_id TEXT,
+                    brand TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    variant_name TEXT NOT NULL,
+                    ex_showroom_price_inr REAL,
+                    price_delta_inr REAL,
+                    is_base INTEGER NOT NULL DEFAULT 0,
+                    is_reviewed_variant INTEGER NOT NULL DEFAULT 0,
+                    abs_channels TEXT,
+                    braking_front TEXT,
+                    braking_rear TEXT,
+                    wheel_type TEXT,
+                    instrument_cluster TEXT,
+                    key_features_json TEXT,
+                    diff_from_base_json TEXT,
+                    colors_json TEXT,
+                    oem_url TEXT,
+                    source_type TEXT NOT NULL DEFAULT 'gemini_search',
+                    verified_at TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_variants_moto ON motorcycle_variants(motorcycle_id);
+                CREATE INDEX IF NOT EXISTS idx_variants_brand_model ON motorcycle_variants(brand, model);
 
                 CREATE TABLE IF NOT EXISTS app_metadata (
                     key TEXT PRIMARY KEY,
@@ -420,7 +445,7 @@ class SQLiteMotoRepository:
         with self._connect() as conn:
             conn.execute(
                 """
-                INSERT OR IGNORE INTO review_chunks (
+                INSERT OR REPLACE INTO review_chunks (
                     chunk_id, motorcycle_id, brand, model, variant, body_type,
                     youtube_url, text
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -664,6 +689,148 @@ class SQLiteMotoRepository:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    def get_variants(
+        self,
+        motorcycle_id: Optional[str] = None,
+        brand: Optional[str] = None,
+        model: Optional[str] = None,
+    ) -> List[MotorcycleVariant]:
+        with self._connect() as conn:
+            rows = []
+            if motorcycle_id:
+                rows = conn.execute(
+                    "SELECT * FROM motorcycle_variants WHERE motorcycle_id = ? ORDER BY COALESCE(ex_showroom_price_inr, 99999999) ASC, variant_name ASC",
+                    (motorcycle_id,),
+                ).fetchall()
+            if not rows and brand and model:
+                rows = conn.execute(
+                    "SELECT * FROM motorcycle_variants WHERE LOWER(brand) = ? AND LOWER(model) = ? ORDER BY COALESCE(ex_showroom_price_inr, 99999999) ASC, variant_name ASC",
+                    (brand.strip().lower(), model.strip().lower()),
+                ).fetchall()
+
+        out: List[MotorcycleVariant] = []
+        for r in rows:
+            try:
+                key_feats = json.loads(r["key_features_json"] or "[]")
+            except Exception:
+                key_feats = []
+            try:
+                diffs = json.loads(r["diff_from_base_json"] or "[]")
+            except Exception:
+                diffs = []
+            try:
+                colors = json.loads(r["colors_json"] or "[]")
+            except Exception:
+                colors = []
+
+            out.append(
+                MotorcycleVariant(
+                    variant_id=r["variant_id"],
+                    motorcycle_id=r["motorcycle_id"],
+                    brand=r["brand"],
+                    model=r["model"],
+                    variant_name=r["variant_name"],
+                    ex_showroom_price_inr=r["ex_showroom_price_inr"],
+                    price_delta_inr=r["price_delta_inr"],
+                    is_base=bool(r["is_base"]),
+                    is_reviewed_variant=bool(r["is_reviewed_variant"]),
+                    abs_channels=r["abs_channels"],
+                    braking_front=r["braking_front"],
+                    braking_rear=r["braking_rear"],
+                    wheel_type=r["wheel_type"],
+                    instrument_cluster=r["instrument_cluster"],
+                    key_features=key_feats if isinstance(key_feats, list) else [],
+                    diff_from_base=diffs if isinstance(diffs, list) else [],
+                    colors=colors if isinstance(colors, list) else [],
+                    oem_url=r["oem_url"],
+                    source_type=r["source_type"] or "gemini_search",
+                    verified_at=r["verified_at"],
+                )
+            )
+        return out
+
+    def save_variants(
+        self,
+        motorcycle_id: Optional[str],
+        brand: str,
+        model: str,
+        variants: List[MotorcycleVariant],
+    ) -> None:
+        with self._connect() as conn:
+            if motorcycle_id:
+                conn.execute("DELETE FROM motorcycle_variants WHERE motorcycle_id = ?", (motorcycle_id,))
+            conn.execute(
+                "DELETE FROM motorcycle_variants WHERE LOWER(brand) = ? AND LOWER(model) = ?",
+                (brand.strip().lower(), model.strip().lower()),
+            )
+            for v in variants:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO motorcycle_variants (
+                        variant_id, motorcycle_id, brand, model, variant_name,
+                        ex_showroom_price_inr, price_delta_inr, is_base, is_reviewed_variant,
+                        abs_channels, braking_front, braking_rear, wheel_type,
+                        instrument_cluster, key_features_json, diff_from_base_json,
+                        colors_json, oem_url, source_type, verified_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        v.variant_id,
+                        v.motorcycle_id or motorcycle_id,
+                        brand.strip(),
+                        model.strip(),
+                        v.variant_name,
+                        v.ex_showroom_price_inr,
+                        v.price_delta_inr,
+                        1 if v.is_base else 0,
+                        1 if v.is_reviewed_variant else 0,
+                        v.abs_channels,
+                        v.braking_front,
+                        v.braking_rear,
+                        v.wheel_type,
+                        v.instrument_cluster,
+                        json.dumps(v.key_features),
+                        json.dumps(v.diff_from_base),
+                        json.dumps(v.colors),
+                        v.oem_url,
+                        v.source_type,
+                        v.verified_at,
+                    ),
+                )
+
+    def get_motorcycles_missing_variants(self, limit: int = 8) -> List[MotorcycleBrief]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT m.* FROM motorcycles m
+                LEFT JOIN (
+                    SELECT LOWER(brand) AS vb, LOWER(model) AS vm, COUNT(*) AS cnt
+                    FROM motorcycle_variants
+                    GROUP BY LOWER(brand), LOWER(model)
+                ) v ON LOWER(m.brand) = v.vb AND LOWER(m.model) = v.vm
+                WHERE COALESCE(v.cnt, 0) = 0
+                ORDER BY m.brand ASC, m.model ASC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [
+            MotorcycleBrief(
+                motorcycle_id=r["motorcycle_id"],
+                brand=r["brand"],
+                model=r["model"],
+                variant=r["variant"],
+                body_type=r["body_type"],
+                ex_showroom_price_inr=r["ex_showroom_price_inr"],
+                engine_cc=r["engine_cc"],
+                power_bhp=r["power_bhp"],
+                mileage_kmpl=r["mileage_kmpl"],
+                youtube_url=r["youtube_url"],
+                image_url=r["image_url"],
+            )
+            for r in rows
+        ]
+
     def get_metadata(self, key: str) -> Optional[str]:
         with self._connect() as conn:
             row = conn.execute("SELECT value FROM app_metadata WHERE key = ?", (key,)).fetchone()
@@ -682,6 +849,7 @@ class SQLiteMotoRepository:
                 "motorcycles_count": self._count(conn, "motorcycles"),
                 "chunks_count": self._count(conn, "review_chunks"),
                 "image_cache_count": self._count(conn, "image_cache"),
+                "variants_count": self._count(conn, "motorcycle_variants"),
             }
 
 
