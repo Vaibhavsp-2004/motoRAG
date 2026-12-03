@@ -4,6 +4,7 @@ WORKDIR /frontend
 COPY package.json ./
 RUN npm install --include=dev
 COPY index.html tsconfig.json tsconfig.app.json tsconfig.node.json postcss.config.cjs tailwind.config.cjs vite.config.ts ./
+COPY public ./public
 COPY src ./src
 RUN npm run build
 

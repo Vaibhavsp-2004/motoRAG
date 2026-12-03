@@ -1,10 +1,10 @@
 import { useEffect, useState } from 'react';
 import { NavLink, Link } from 'react-router-dom';
-import { Compass, LogIn, LogOut, Menu, X } from 'lucide-react';
+import { AlertTriangle, Compass, LogIn, LogOut, Menu, X } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 
 export const NavBar = () => {
-  const { user, signInWithGoogle, logout } = useAuth();
+  const { user, authError, clearAuthError, signInWithGoogle, logout } = useAuth();
   const [savedCount, setSavedCount] = useState<number>(0);
   const [compareCount, setCompareCount] = useState<number>(0);
   const [mobileOpen, setMobileOpen] = useState(false);
@@ -37,13 +37,17 @@ export const NavBar = () => {
   return (
     <header className="sticky top-0 z-50 bg-[#0A0B0E]/90 backdrop-blur-md border-b border-[#222634]">
       <div className="max-w-6xl mx-auto px-6 h-16 flex items-center justify-between gap-6">
-        {/* Zone 1: Single wordmark */}
+        {/* Zone 1: Brand Logo */}
         <Link
           to="/"
-          className="text-lg font-bold tracking-tight text-white hover:text-[#F3D97D] transition-colors whitespace-nowrap shrink-0 flex items-center gap-2.5"
+          aria-label="motoRAG Home"
+          className="whitespace-nowrap shrink-0 flex items-center hover:opacity-90 transition-opacity"
         >
-          <span className="w-2.5 h-2.5 bg-gradient-to-br from-[#FFF3C4] to-[#D4AF37] rounded-sm transform rotate-45 shadow-[0_0_10px_rgba(212,175,55,0.45)]" />
-          <span>motoRAG</span>
+          <img
+            src="/assets/aistudio/motorag_final_logo_9ee9859d.png"
+            alt="motoRAG"
+            className="h-11 w-auto object-contain mix-blend-screen select-none"
+          />
         </Link>
 
         {/* Zone 2: 5 concise single-line text links */}
@@ -167,6 +171,27 @@ export const NavBar = () => {
                 <span>Sign In with Google</span>
               </button>
             )}
+          </div>
+        </div>
+      )}
+      {authError && (
+        <div
+          role="alert"
+          className="border-t border-amber-500/30 bg-amber-950/70 px-6 py-2.5 text-xs text-amber-100"
+        >
+          <div className="max-w-6xl mx-auto flex items-center justify-between gap-4">
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+              <span>{authError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={clearAuthError}
+              className="text-amber-300 hover:text-white p-1 shrink-0"
+              aria-label="Dismiss authentication message"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
           </div>
         </div>
       )}

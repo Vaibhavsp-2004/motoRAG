@@ -76,6 +76,13 @@ app.add_middleware(
 )
 
 
+@app.middleware("http")
+async def add_coop_header(request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("Cross-Origin-Opener-Policy", "same-origin-allow-popups")
+    return response
+
+
 @app.get("/api/health")
 @app.get("/health")
 async def health() -> Dict[str, Any]:
@@ -423,6 +430,14 @@ _dist_path = Path(settings.dist_dir)
 _assets_path = _dist_path / "assets"
 if _assets_path.is_dir():
     app.mount("/assets", StaticFiles(directory=str(_assets_path)), name="spa-assets")
+
+
+@app.get("/favicon.ico", include_in_schema=False)
+async def favicon_ico():
+    logo_icon = _dist_path / "assets" / "aistudio" / "motorag_final_logo_9ee9859d.png"
+    if logo_icon.is_file():
+        return FileResponse(str(logo_icon), media_type="image/png")
+    return JSONResponse({"error": "Not found"}, status_code=404)
 
 
 @app.get("/{full_path:path}", include_in_schema=False)
