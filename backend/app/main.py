@@ -1,14 +1,17 @@
-"""MotoRAG Python FastAPI Entrypoint — REST + SSE Streaming + Multi-Agent Scheduler."""
+"""MotoRAG Python FastAPI Entrypoint — REST + SSE Streaming + Multi-Agent Scheduler + SPA Serving."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import RedirectResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 
 from .agents import AgentOrchestrator, calculate_on_road_cost
 from .config import settings
@@ -41,8 +44,17 @@ daily_scheduler = DailyDiscoveryScheduler(orchestrator)
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     store.load_data()
-    store.assert_pinecone_configured()
-    store.ensure_pinecone_corpus_synced()
+    if store.pinecone_active:
+        asyncio.create_task(asyncio.to_thread(store.ensure_pinecone_corpus_synced))
+
+    async def _initial_discovery() -> None:
+        if not orchestrator.discoveries:
+            try:
+                await orchestrator.run_launch_discovery(apply_immediately=False)
+            except Exception:
+                pass
+
+    asyncio.create_task(_initial_discovery())
     daily_scheduler.start()
     yield
     daily_scheduler.stop()
@@ -51,7 +63,7 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(
     title="MotoRAG Multi-Agent Intelligence API",
     version="2.0.0",
-    description="Hybrid Pinecone + SQL motorcycle RAG and 5-Agent daily launch discovery backend.",
+    description="Hybrid Pinecone + SQLite motorcycle RAG and 5-Agent daily launch discovery backend.",
     lifespan=lifespan,
 )
 
@@ -67,14 +79,19 @@ app.add_middleware(
 @app.get("/api/health")
 @app.get("/health")
 async def health() -> Dict[str, Any]:
+    if store.pinecone_active:
+        store.refresh_pinecone_count()
+    pc_status = store.get_pinecone_status()
     return {
         "status": "ok",
         "backend_engine": "python-fastapi",
         "database": sqlite_repo.get_stats(),
         "chunks_loaded": len(store.chunks),
         "motorcycles_count": len(store.motorcycles),
+        "specs_loaded": len(store.specs_map),
         "pinecone_active": store.pinecone_active,
         "pinecone_compulsory": True,
+        "pinecone_status": pc_status,
         "vector_engine": independent_vector_engine.get_stats(),
         "cache_hit_rate": store.query_cache.hit_rate,
         "daily_discovery_last_run": daily_scheduler.last_run_at,
@@ -84,9 +101,11 @@ async def health() -> Dict[str, Any]:
 @app.get("/api/embeddings/status")
 @app.get("/embeddings/status")
 async def embeddings_status() -> Dict[str, Any]:
+    if store.pinecone_active:
+        store.refresh_pinecone_count()
     return {
         "independent_vector_engine": independent_vector_engine.get_stats(),
-        "pinecone": {"compulsory": True, "configured": store.pinecone_active},
+        "pinecone": store.get_pinecone_status(),
         "bm25_chunks": len(store.chunks),
     }
 
@@ -152,12 +171,30 @@ async def motorcycle_image(
     model: str = Query(...),
     youtube_url: Optional[str] = Query(default=None),
     redirect: bool = Query(default=False),
+    proxy: bool = Query(default=False),
 ):
     resolved = await motorcycle_image_resolver.resolve(brand, model, youtube_url)
     if not resolved or not resolved.get("image_url"):
         raise HTTPException(status_code=404, detail="No verified model image found")
-    if redirect:
-        return RedirectResponse(url=resolved["image_url"], status_code=302)
+
+    target_url = resolved["image_url"]
+    for m in store.motorcycles:
+        if (m.brand or "").lower() == brand.strip().lower() and (m.model or "").lower() == model.strip().lower():
+            m.image_url = target_url
+
+    if proxy or redirect:
+        fetched = await motorcycle_image_resolver.fetch_image_bytes(target_url)
+        if fetched:
+            content, media_type = fetched
+            return Response(
+                content=content,
+                media_type=media_type,
+                headers={"Cache-Control": "public, max-age=86400"},
+            )
+        if redirect:
+            return RedirectResponse(url=target_url, status_code=302)
+        raise HTTPException(status_code=502, detail="Unable to stream verified image upstream")
+
     return resolved
 
 
@@ -191,25 +228,46 @@ async def list_motorcycles(
                 for m in items
                 if q in (m.brand or "").lower() or q in (m.model or "").lower() or q in (m.body_type or "").lower()
             ]
+    for m in items:
+        if not m.image_url:
+            m.image_url = motorcycle_image_resolver.get_cached(m.brand, m.model, m.youtube_url)
     return items
 
 
 @app.get("/api/motorcycles/{motorcycle_id}")
 @app.get("/motorcycles/{motorcycle_id}")
 async def motorcycle_detail(motorcycle_id: str) -> Dict[str, Any]:
-    bike = next((m for m in store.motorcycles if m.motorcycle_id == motorcycle_id), None)
+    bike = sqlite_repo.get_motorcycle_by_id(motorcycle_id, store.find_specs) or next(
+        (m for m in store.motorcycles if m.motorcycle_id == motorcycle_id),
+        None,
+    )
     if not bike:
         raise HTTPException(status_code=404, detail="Motorcycle not found")
+
+    raw_chunks = sqlite_repo.get_chunks_by_motorcycle_id(motorcycle_id, 10)
+    if not raw_chunks:
+        raw_chunks = [c for c in store.chunks if c.get("motorcycle_id") == motorcycle_id][:10]
+
     chunks = [
         {
             "chunk_id": c.get("chunk_id"),
             "text": c.get("text"),
             "youtube_url": format_youtube_embed(c.get("youtube_url")),
         }
-        for c in store.chunks
-        if c.get("motorcycle_id") == motorcycle_id
-    ][:10]
-    return {**bike.model_dump(), "chunks": chunks}
+        for c in raw_chunks
+    ]
+
+    img_url = bike.image_url or motorcycle_image_resolver.get_cached(bike.brand, bike.model, bike.youtube_url)
+    if (not img_url or "ytimg.com" in img_url) and bike.brand and bike.model:
+        live_resolved = await motorcycle_image_resolver.resolve(bike.brand, bike.model, bike.youtube_url)
+        if live_resolved and live_resolved.get("image_url"):
+            img_url = live_resolved["image_url"]
+            bike.image_url = img_url
+
+    payload = bike.model_dump()
+    payload["image_url"] = img_url
+    payload["chunks"] = chunks
+    return payload
 
 
 @app.get("/api/chunks/{chunk_id}")
@@ -219,13 +277,15 @@ async def chunk_detail(chunk_id: str) -> Dict[str, Any]:
     if not c:
         raise HTTPException(status_code=404, detail="Chunk not found")
     specs = store.find_specs(c.get("brand"), c.get("model"))
+    yt_embed = format_youtube_embed(c.get("youtube_url"))
     return {
         "chunk_id": c.get("chunk_id"),
         "motorcycle_id": c.get("motorcycle_id"),
         "brand": c.get("brand"),
         "model": c.get("model"),
         "variant": c.get("variant"),
-        "youtube_url": format_youtube_embed(c.get("youtube_url")),
+        "youtube_url": yt_embed,
+        "image_url": motorcycle_image_resolver.get_cached(c.get("brand"), c.get("model"), yt_embed),
         "snippet": c.get("text", ""),
         "specs": specs.model_dump() if specs else None,
     }
@@ -234,14 +294,18 @@ async def chunk_detail(chunk_id: str) -> Dict[str, Any]:
 @app.post("/api/ask", response_model=AskResponse)
 @app.post("/ask", response_model=AskResponse)
 async def ask(req: AskRequest) -> AskResponse:
-    sources, criteria, cache_hit, backend = store.hybrid_search(
-        query=req.question,
-        brand=req.brand,
-        motorcycle_id=req.motorcycle_id,
-        body_type=req.body_type,
-        top_k=req.top_k,
-    )
-    answer = store.format_grounded_synthesis(req.question, sources)
+    try:
+        sources, criteria, cache_hit, backend = store.hybrid_search(
+            query=req.question,
+            brand=req.brand,
+            motorcycle_id=req.motorcycle_id,
+            body_type=req.body_type,
+            top_k=req.top_k,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    answer = await store.generate_answer(req.question, sources)
     return AskResponse(
         answer=answer,
         sources=sources,
@@ -253,13 +317,16 @@ async def ask(req: AskRequest) -> AskResponse:
 
 @app.post("/api/ask/stream")
 async def ask_stream(req: AskRequest) -> StreamingResponse:
-    sources, criteria, cache_hit, backend = store.hybrid_search(
-        query=req.question,
-        brand=req.brand,
-        motorcycle_id=req.motorcycle_id,
-        body_type=req.body_type,
-        top_k=req.top_k,
-    )
+    try:
+        sources, criteria, cache_hit, backend = store.hybrid_search(
+            query=req.question,
+            brand=req.brand,
+            motorcycle_id=req.motorcycle_id,
+            body_type=req.body_type,
+            top_k=req.top_k,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     async def event_generator():
         meta_payload = json.dumps({
@@ -278,7 +345,10 @@ async def ask_stream(req: AskRequest) -> StreamingResponse:
 
 @app.post("/api/agent/recommend", response_model=RecommendResponse)
 async def agent_recommend(req: RecommendRequest) -> RecommendResponse:
-    return await orchestrator.recommend(req)
+    try:
+        return await orchestrator.recommend(req)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
 @app.get("/api/agent/launches")
@@ -287,6 +357,7 @@ async def get_launches() -> Dict[str, Any]:
         "schedule_hour_utc": settings.daily_discovery_hour_utc,
         "last_run_at": daily_scheduler.last_run_at,
         "items": [d.model_dump() for d in orchestrator.discoveries],
+        "runs": sqlite_repo.load_agent_runs(),
     }
 
 
@@ -298,6 +369,28 @@ async def trigger_discovery(
     res = await orchestrator.run_launch_discovery(apply_immediately=apply_immediately)
     daily_scheduler._save_state(res.items[0].discovered_at if res.items else "")
     return res
+
+
+@app.post("/api/agent/launches/{discovery_id}/apply")
+async def apply_launch(
+    discovery_id: str,
+    _admin: Dict[str, Any] = Depends(require_admin_user),
+) -> Dict[str, Any]:
+    result = orchestrator.apply_discovery(discovery_id)
+    if not result:
+        raise HTTPException(status_code=404, detail="Launch discovery not found")
+    return result
+
+
+@app.post("/api/agent/launches/{discovery_id}/reject")
+async def reject_launch(
+    discovery_id: str,
+    _admin: Dict[str, Any] = Depends(require_admin_user),
+) -> Dict[str, Any]:
+    result = orchestrator.reject_discovery(discovery_id)
+    if not result:
+        raise HTTPException(status_code=404, detail="Launch discovery not found")
+    return result
 
 
 @app.post("/api/agent/watchdog", response_model=DiscoveryRunResponse)
@@ -319,4 +412,34 @@ async def on_road_estimate(req: OnRoadEstimateRequest) -> OnRoadEstimateResponse
 
 @app.post("/api/benchmarks/run", response_model=BenchmarkRunResponse)
 async def run_benchmarks() -> BenchmarkRunResponse:
-    return await orchestrator.run_benchmark_guard()
+    try:
+        return await orchestrator.run_benchmark_guard()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+# --- Production SPA Frontend Serving (Single-Server Render Deployment) ---
+_dist_path = Path(settings.dist_dir)
+_assets_path = _dist_path / "assets"
+if _assets_path.is_dir():
+    app.mount("/assets", StaticFiles(directory=str(_assets_path)), name="spa-assets")
+
+
+@app.get("/{full_path:path}", include_in_schema=False)
+async def serve_spa(full_path: str):
+    if full_path.startswith("api/"):
+        return JSONResponse({"error": "Not found"}, status_code=404)
+
+    candidate = (_dist_path / full_path).resolve() if full_path else None
+    if candidate and candidate.is_file() and str(candidate).startswith(str(_dist_path.resolve())):
+        return FileResponse(str(candidate))
+
+    index_html = _dist_path / "index.html"
+    if index_html.is_file():
+        return FileResponse(str(index_html))
+
+    return JSONResponse(
+        {
+            "message": "MotoRAG FastAPI Backend active. Build frontend static assets into dist/ or run Vite dev server."
+        }
+    )

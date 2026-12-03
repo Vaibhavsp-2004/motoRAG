@@ -22,15 +22,13 @@ pip install -r requirements.txt
 
 # Export keys (or copy ../.env.example to .env)
 export GEMINI_API_KEY="your-key"
-export PINECONE_API_KEY="your-pinecone-key"          # Optional (Starter Free Tier)
-export PINECONE_INDEX_HOST="https://your-index.svc"  # Optional
+export PINECONE_API_KEY="your-pinecone-key"          # Compulsory (Starter Free Tier)
+export PINECONE_INDEX_HOST="https://your-index.svc"  # Compulsory
 
-# Start FastAPI with hot reload on port 8000
-uvicorn app.main:app --reload --port 8000
+# Build frontend & serve everything from FastAPI on Render/Production
+npm run build
+PYTHONPATH=backend uvicorn app.main:app --host 0.0.0.0 --port 8000
 ```
 
-Then point the port-3000 Node/Vite gateway to your FastAPI server without changing a single line of React code:
+In development, `npm run dev` starts FastAPI on port 8000 and Vite on port 3000 with `/api` proxied directly to FastAPI.
 
-```bash
-FASTAPI_BACKEND_URL=http://127.0.0.1:8000 npm run dev
-```

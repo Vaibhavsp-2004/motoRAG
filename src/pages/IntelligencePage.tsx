@@ -702,15 +702,14 @@ export const IntelligencePage = () => {
               </div>
 
               <div className="space-y-2.5">
-                <div className="font-semibold text-white">Run FastAPI Locally &amp; Connect</div>
+                <div className="font-semibold text-white">Run FastAPI + Vite Locally</div>
                 <pre className="bg-[#0A0B0E] border border-[#242836] rounded-xl p-3.5 font-mono text-[11px] text-[#F3D97D] overflow-x-auto leading-relaxed">
-{`cd backend
-python -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
-uvicorn app.main:app --reload --port 8000
+{`python3 -m venv .venv && source .venv/bin/activate
+pip install -r backend/requirements.txt
+PYTHONPATH=backend uvicorn app.main:app --reload --port 8000
 
 # Swagger Docs: http://localhost:8000/docs
-# Connect Gateway: FASTAPI_BACKEND_URL=http://localhost:8000`}
+# Vite UI (port 3000 -> /api -> 8000): npm run dev`}
                 </pre>
               </div>
             </div>

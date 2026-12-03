@@ -9,7 +9,7 @@ import {
   type MotorcycleBrief,
   type Source,
 } from '../services/api';
-import { getMotorcycleImage, getMotorcycleFallbackImage } from '../utils/motorcycleImages';
+import { getMotorcycleImage, handleMotorcycleImageError } from '../utils/motorcycleImages';
 import { deleteDoc, doc, serverTimestamp, setDoc } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import {
@@ -231,12 +231,9 @@ export const DetailsPage = () => {
               )}
               alt={`${brand} ${model}`}
               referrerPolicy="no-referrer"
-              onError={(e) => {
-                const img = e.currentTarget;
-                if (img.dataset.fallbackApplied) return;
-                img.dataset.fallbackApplied = '1';
-                img.src = getMotorcycleFallbackImage(youtubeUrl);
-              }}
+              onError={(e) =>
+                handleMotorcycleImageError(e.currentTarget, brand, model, youtubeUrl)
+              }
               className="h-full object-contain"
             />
           </div>

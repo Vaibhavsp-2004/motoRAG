@@ -10,7 +10,7 @@ import {
   type MotorcycleBrief,
   type CompareAnalysisResponse,
 } from '../services/api';
-import { getMotorcycleImage, getMotorcycleFallbackImage } from '../utils/motorcycleImages';
+import { getMotorcycleImage, handleMotorcycleImageError } from '../utils/motorcycleImages';
 import {
   Scale,
   Plus,
@@ -251,12 +251,14 @@ export const ComparePage = () => {
                               )}
                               alt={`${bike.brand} ${bike.model}`}
                               referrerPolicy="no-referrer"
-                              onError={(e) => {
-                                const img = e.currentTarget;
-                                if (img.dataset.fallbackApplied) return;
-                                img.dataset.fallbackApplied = '1';
-                                img.src = getMotorcycleFallbackImage(bike.youtube_url);
-                              }}
+                              onError={(e) =>
+                                handleMotorcycleImageError(
+                                  e.currentTarget,
+                                  bike.brand,
+                                  bike.model,
+                                  bike.youtube_url
+                                )
+                              }
                               className="w-full h-full object-contain"
                             />
                           </div>

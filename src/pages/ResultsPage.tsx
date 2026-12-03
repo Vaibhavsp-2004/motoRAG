@@ -14,7 +14,7 @@ import {
   Send,
   MessageSquare,
 } from 'lucide-react';
-import { getMotorcycleImage, getMotorcycleFallbackImage } from '../utils/motorcycleImages';
+import { getMotorcycleImage, handleMotorcycleImageError } from '../utils/motorcycleImages';
 import {
   agentRecommend,
   askQuestionStream,
@@ -403,12 +403,14 @@ export const ResultsPage = () => {
                         )}
                         alt={`${src.brand} ${src.model}`}
                         referrerPolicy="no-referrer"
-                        onError={(e) => {
-                          const img = e.currentTarget;
-                          if (img.dataset.fallbackApplied) return;
-                          img.dataset.fallbackApplied = '1';
-                          img.src = getMotorcycleFallbackImage(src.youtube_url);
-                        }}
+                        onError={(e) =>
+                          handleMotorcycleImageError(
+                            e.currentTarget,
+                            src.brand,
+                            src.model,
+                            src.youtube_url
+                          )
+                        }
                         className="w-full h-full object-contain"
                       />
                     </div>

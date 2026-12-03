@@ -43,6 +43,22 @@ const NEUTRAL_STUDIO_SVG =
     </svg>`
   );
 
+export function getMotorcycleProxyImage(
+  brand?: string,
+  model?: string,
+  youtubeUrl?: string
+): string | null {
+  if (!brand || !model) return null;
+  const apiBase = resolveApiBaseForImages();
+  const params = new URLSearchParams({
+    brand: brand.trim(),
+    model: model.trim(),
+    proxy: '1',
+  });
+  if (youtubeUrl) params.set('youtube_url', youtubeUrl);
+  return `${apiBase}/api/motorcycles/image?${params.toString()}`;
+}
+
 export function getMotorcycleImage(
   brand?: string,
   model?: string,
@@ -54,15 +70,9 @@ export function getMotorcycleImage(
     return imageUrl.trim();
   }
 
-  if (brand && model) {
-    const apiBase = resolveApiBaseForImages();
-    const params = new URLSearchParams({
-      brand: brand.trim(),
-      model: model.trim(),
-      redirect: '1',
-    });
-    if (youtubeUrl) params.set('youtube_url', youtubeUrl);
-    return `${apiBase}/api/motorcycles/image?${params.toString()}`;
+  const proxyUrl = getMotorcycleProxyImage(brand, model, youtubeUrl);
+  if (proxyUrl) {
+    return proxyUrl;
   }
 
   return getYouTubeThumbnailFromUrl(youtubeUrl) || NEUTRAL_STUDIO_SVG;
@@ -70,4 +80,30 @@ export function getMotorcycleImage(
 
 export function getMotorcycleFallbackImage(youtubeUrl?: string): string {
   return getYouTubeThumbnailFromUrl(youtubeUrl) || NEUTRAL_STUDIO_SVG;
+}
+
+export function handleMotorcycleImageError(
+  img: HTMLImageElement,
+  brand?: string,
+  model?: string,
+  youtubeUrl?: string
+): void {
+  const currentSrc = img.getAttribute('src') || '';
+  const proxyUrl = getMotorcycleProxyImage(brand, model, youtubeUrl);
+  if (proxyUrl && !img.dataset.proxyAttempted && !currentSrc.includes('proxy=1')) {
+    img.dataset.proxyAttempted = '1';
+    img.src = proxyUrl;
+    return;
+  }
+
+  const ytThumb = getYouTubeThumbnailFromUrl(youtubeUrl);
+  if (ytThumb && !img.dataset.ytAttempted && currentSrc !== ytThumb) {
+    img.dataset.ytAttempted = '1';
+    img.src = ytThumb;
+    return;
+  }
+
+  if (img.dataset.fallbackApplied) return;
+  img.dataset.fallbackApplied = '1';
+  img.src = NEUTRAL_STUDIO_SVG;
 }

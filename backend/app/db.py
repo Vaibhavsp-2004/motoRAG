@@ -603,6 +603,67 @@ class SQLiteMotoRepository:
                 ),
             )
 
+    def get_motorcycle_by_id(self, motorcycle_id: str, specs_lookup=None) -> Optional[MotorcycleBrief]:
+        with self._connect() as conn:
+            r = conn.execute(
+                "SELECT * FROM motorcycles WHERE motorcycle_id = ?",
+                (motorcycle_id,),
+            ).fetchone()
+        if not r:
+            return None
+        sp = specs_lookup(r["brand"], r["model"]) if specs_lookup else None
+        return MotorcycleBrief(
+            motorcycle_id=r["motorcycle_id"],
+            brand=r["brand"],
+            model=r["model"],
+            variant=r["variant"],
+            body_type=r["body_type"],
+            ex_showroom_price_inr=r["ex_showroom_price_inr"],
+            engine_cc=r["engine_cc"],
+            power_bhp=r["power_bhp"],
+            mileage_kmpl=r["mileage_kmpl"],
+            youtube_url=r["youtube_url"],
+            image_url=r["image_url"],
+            official_source_url=r["official_source_url"],
+            last_verified_at=r["last_verified_at"],
+            specs=sp,
+        )
+
+    def get_chunks_by_motorcycle_id(self, motorcycle_id: str, limit: int = 10) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM review_chunks WHERE motorcycle_id = ? ORDER BY rowid ASC LIMIT ?",
+                (motorcycle_id, limit),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def save_agent_run(
+        self,
+        run_id: str,
+        agent_type: str,
+        status: str,
+        summary: str,
+        discovered_count: int = 0,
+        created_at: Optional[str] = None,
+    ) -> None:
+        ts = created_at or datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO agent_runs (run_id, agent_type, status, summary, discovered_count, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (run_id, agent_type, status, summary, discovered_count, ts),
+            )
+
+    def load_agent_runs(self, limit: int = 15) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM agent_runs ORDER BY created_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
     def get_metadata(self, key: str) -> Optional[str]:
         with self._connect() as conn:
             row = conn.execute("SELECT value FROM app_metadata WHERE key = ?", (key,)).fetchone()

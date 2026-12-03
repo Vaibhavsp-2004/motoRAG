@@ -9,6 +9,8 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
     gemini_api_key: str = ""
+    openrouter_api_key: str = ""
+    openrouter_model: str = "meta-llama/llama-3.3-70b-instruct:free"
     pinecone_api_key: str = ""
     pinecone_index_host: str = ""
     pinecone_namespace: str = "motorag-reviews"
@@ -20,6 +22,7 @@ class Settings(BaseSettings):
     data_dir: str = str(Path(__file__).resolve().parents[2] / "data")
     chunks_path: str = str(Path(__file__).resolve().parents[2] / "chunks.jsonl")
     specs_csv_path: str = str(Path(__file__).resolve().parents[2] / "data" / "processed" / "ice_motorcycles.csv")
+    dist_dir: str = str(Path(__file__).resolve().parents[2] / "dist")
 
     allowed_oem_domains: Tuple[str, ...] = (
         "yamaha-motor-india.com",

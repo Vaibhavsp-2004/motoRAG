@@ -4,14 +4,13 @@ import { NavBar } from '../components/NavBar';
 import { GoldWaveCanvas } from '../components/GoldWaveCanvas';
 import { useSearch } from '../context/SearchContext';
 import { listMotorcycles, type MotorcycleBrief } from '../services/api';
-import { getMotorcycleImage, getMotorcycleFallbackImage } from '../utils/motorcycleImages';
+import { getMotorcycleImage, handleMotorcycleImageError } from '../utils/motorcycleImages';
 import { extractPromptProperties } from '../utils/promptParser';
 import { Search, ArrowRight, Gauge, Fuel, Zap } from 'lucide-react';
-
-const HERO_IMAGE = '/src/assets/images/hero_motorcycle_showcase_1791705992085.jpg';
-const ADVENTURE_IMAGE = '/src/assets/images/moto_adventure_trail_1791706004672.jpg';
-const SPORT_IMAGE = '/src/assets/images/moto_sport_apex_1791706016325.jpg';
-const ROADSTER_IMAGE = '/src/assets/images/moto_classic_roadster_1791706029378.jpg';
+import HERO_IMAGE from '../assets/images/hero_motorcycle_showcase_1791705992085.jpg';
+import ADVENTURE_IMAGE from '../assets/images/moto_adventure_trail_1791706004672.jpg';
+import SPORT_IMAGE from '../assets/images/moto_sport_apex_1791706016325.jpg';
+import ROADSTER_IMAGE from '../assets/images/moto_classic_roadster_1791706029378.jpg';
 
 const QUICK_PROMPTS = [
   'Faired motorcycles for track riding',
@@ -347,12 +346,14 @@ export const HomePage = () => {
                       alt={`${bike.brand} ${bike.model}`}
                       referrerPolicy="no-referrer"
                       loading="lazy"
-                      onError={(e) => {
-                        const img = e.currentTarget;
-                        if (img.dataset.fallbackApplied) return;
-                        img.dataset.fallbackApplied = '1';
-                        img.src = getMotorcycleFallbackImage(bike.youtube_url);
-                      }}
+                      onError={(e) =>
+                        handleMotorcycleImageError(
+                          e.currentTarget,
+                          bike.brand,
+                          bike.model,
+                          bike.youtube_url
+                        )
+                      }
                       className="w-full h-full object-contain group-hover:scale-105 transition-transform duration-300"
                     />
                     <div className="absolute top-2.5 right-2.5 bg-black/80 backdrop-blur-sm text-[10px] font-semibold text-[#F3D97D] px-2 py-0.5 rounded border border-[#D4AF37]/30">

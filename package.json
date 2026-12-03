@@ -4,21 +4,16 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
-    "dev": "tsx server.ts",
+    "dev": "sh -c 'UVICORN=$([ -x .venv/bin/uvicorn ] && echo .venv/bin/uvicorn || command -v uvicorn); PYTHONPATH=backend $UVICORN app.main:app --host 127.0.0.1 --port 8000 & FASTAPI_PID=$!; trap \"kill $FASTAPI_PID 2>/dev/null || true\" EXIT INT TERM; npx vite --host 0.0.0.0 --port 3000'",
     "build": "vite build",
-    "start": "tsx server.ts",
-    "lint": "oxlint src server.ts",
+    "start": "sh -c '[ -x .venv/bin/uvicorn ] && UVICORN=.venv/bin/uvicorn || UVICORN=uvicorn; PYTHONPATH=backend exec $UVICORN app.main:app --host 0.0.0.0 --port ${PORT:-3000}'",
+    "lint": "oxlint src",
     "preview": "vite preview"
   },
   "dependencies": {
-    "@google/genai": "latest",
     "@hookform/resolvers": "^3.9.1",
-    "@pinecone-database/pinecone": "^9.2.0",
     "axios": "^1.7.9",
-    "cors": "^2.8.5",
-    "express": "^4.21.2",
     "firebase": "^13.4.0",
-    "firebase-admin": "^14.5.1",
     "framer-motion": "^11.18.2",
     "lucide-react": "^0.475.0",
     "react": "^18.3.1",
@@ -28,8 +23,6 @@
     "zod": "^3.24.2"
   },
   "devDependencies": {
-    "@types/cors": "^2.8.17",
-    "@types/express": "^4.17.21",
     "@types/node": "^22.13.4",
     "@types/react": "^18.3.18",
     "@types/react-dom": "^18.3.5",
@@ -38,7 +31,6 @@
     "oxlint": "^0.15.11",
     "postcss": "^8.5.1",
     "tailwindcss": "^3.4.17",
-    "tsx": "^4.19.2",
     "typescript": "^5.7.3",
     "vite": "^5.4.14"
   }
