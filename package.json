@@ -4,7 +4,7 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
-    "dev": "sh -c 'UVICORN=$([ -x .venv/bin/uvicorn ] && echo .venv/bin/uvicorn || command -v uvicorn); PYTHONPATH=backend $UVICORN app.main:app --host 127.0.0.1 --port 8000 & FASTAPI_PID=$!; trap \"kill $FASTAPI_PID 2>/dev/null || true\" EXIT INT TERM; npx vite --host 0.0.0.0 --port 3000'",
+    "dev": "sh -c 'UVICORN=$([ -x .venv/bin/uvicorn ] && echo .venv/bin/uvicorn || command -v uvicorn); if [ -n \"$UVICORN\" ]; then PYTHONPATH=backend $UVICORN app.main:app --host 127.0.0.1 --port 8001 & FASTAPI_PID=$!; trap \"kill $FASTAPI_PID 2>/dev/null || true\" EXIT INT TERM; fi; vite --host 0.0.0.0 --port 3000'",
     "build": "vite build",
     "start": "sh -c '[ -x .venv/bin/uvicorn ] && UVICORN=.venv/bin/uvicorn || UVICORN=uvicorn; PYTHONPATH=backend exec $UVICORN app.main:app --host 0.0.0.0 --port ${PORT:-3000}'",
     "lint": "oxlint src",

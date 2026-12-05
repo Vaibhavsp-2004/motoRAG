@@ -44,9 +44,9 @@ export const NavBar = () => {
           className="whitespace-nowrap shrink-0 flex items-center hover:opacity-90 transition-opacity"
         >
           <img
-            src="/assets/aistudio/motorag_final_logo_9ee9859d.png"
+            src="/assets/aistudio/motoRAG_logo_3ee258db.png"
             alt="motoRAG"
-            className="h-11 w-auto object-contain mix-blend-screen select-none"
+            className="h-12 w-auto object-contain mix-blend-screen select-none"
           />
         </Link>
 
