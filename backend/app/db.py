@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+from array import array
 import csv
 import json
 import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from .config import settings
 from .schemas import LaunchDiscoveryItem, MotorcycleBrief, MotorcycleSpecs, MotorcycleVariant
@@ -197,6 +198,38 @@ class SQLiteMotoRepository:
                 );
                 CREATE INDEX IF NOT EXISTS idx_variants_moto ON motorcycle_variants(motorcycle_id);
                 CREATE INDEX IF NOT EXISTS idx_variants_brand_model ON motorcycle_variants(brand, model);
+
+                CREATE TABLE IF NOT EXISTS chunk_embeddings (
+                    chunk_id TEXT PRIMARY KEY,
+                    model TEXT NOT NULL,
+                    dimension INTEGER NOT NULL,
+                    vector_blob BLOB NOT NULL,
+                    text_hash TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_chunk_embeddings_model ON chunk_embeddings(model);
+
+                CREATE TABLE IF NOT EXISTS motorcycle_features_index (
+                    feature_key TEXT PRIMARY KEY,
+                    motorcycle_id TEXT,
+                    brand TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    body_type_norm TEXT,
+                    abs_dual INTEGER NOT NULL DEFAULT 0,
+                    has_tft INTEGER NOT NULL DEFAULT 0,
+                    has_bluetooth INTEGER NOT NULL DEFAULT 0,
+                    has_quickshifter INTEGER NOT NULL DEFAULT 0,
+                    has_cruise_control INTEGER NOT NULL DEFAULT 0,
+                    has_traction_control INTEGER NOT NULL DEFAULT 0,
+                    has_usd_forks INTEGER NOT NULL DEFAULT 0,
+                    has_slipper_clutch INTEGER NOT NULL DEFAULT 0,
+                    has_led INTEGER NOT NULL DEFAULT 0,
+                    is_liquid_cooled INTEGER NOT NULL DEFAULT 0,
+                    variant_names_json TEXT,
+                    feature_tags_json TEXT,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_features_brand_model ON motorcycle_features_index(brand, model);
 
                 CREATE TABLE IF NOT EXISTS app_metadata (
                     key TEXT PRIMARY KEY,
@@ -831,6 +864,166 @@ class SQLiteMotoRepository:
             for r in rows
         ]
 
+    def load_all_variants_grouped(self) -> Dict[str, List[MotorcycleVariant]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM motorcycle_variants ORDER BY COALESCE(ex_showroom_price_inr, 99999999) ASC, variant_name ASC"
+            ).fetchall()
+        grouped: Dict[str, List[MotorcycleVariant]] = {}
+        for r in rows:
+            try:
+                key_feats = json.loads(r["key_features_json"] or "[]")
+            except Exception:
+                key_feats = []
+            try:
+                diffs = json.loads(r["diff_from_base_json"] or "[]")
+            except Exception:
+                diffs = []
+            try:
+                colors = json.loads(r["colors_json"] or "[]")
+            except Exception:
+                colors = []
+
+            v = MotorcycleVariant(
+                variant_id=r["variant_id"],
+                motorcycle_id=r["motorcycle_id"],
+                brand=r["brand"],
+                model=r["model"],
+                variant_name=r["variant_name"],
+                ex_showroom_price_inr=r["ex_showroom_price_inr"],
+                price_delta_inr=r["price_delta_inr"],
+                is_base=bool(r["is_base"]),
+                is_reviewed_variant=bool(r["is_reviewed_variant"]),
+                abs_channels=r["abs_channels"],
+                braking_front=r["braking_front"],
+                braking_rear=r["braking_rear"],
+                wheel_type=r["wheel_type"],
+                instrument_cluster=r["instrument_cluster"],
+                key_features=key_feats if isinstance(key_feats, list) else [],
+                diff_from_base=diffs if isinstance(diffs, list) else [],
+                colors=colors if isinstance(colors, list) else [],
+                oem_url=r["oem_url"],
+                source_type=r["source_type"] or "gemini_search",
+                verified_at=r["verified_at"],
+            )
+            key = f"{v.brand.lower()}::{v.model.lower()}"
+            grouped.setdefault(key, []).append(v)
+        return grouped
+
+    def load_chunk_embeddings(self) -> Dict[str, Tuple[str, List[float]]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT chunk_id, text_hash, vector_blob FROM chunk_embeddings"
+            ).fetchall()
+        out: Dict[str, Tuple[str, List[float]]] = {}
+        for r in rows:
+            blob = r["vector_blob"]
+            if not blob:
+                continue
+            arr = array("f")
+            arr.frombytes(blob)
+            out[str(r["chunk_id"])] = (str(r["text_hash"]), list(arr))
+        return out
+
+    def save_chunk_embeddings_batch(
+        self,
+        items: List[Tuple[str, str, int, List[float], str, str]],
+    ) -> None:
+        if not items:
+            return
+        with self._connect() as conn:
+            payload = []
+            for cid, model_name, dim, vec, text_hash, updated_at in items:
+                arr = array("f", vec)
+                payload.append((cid, model_name, dim, arr.tobytes(), text_hash, updated_at))
+            conn.executemany(
+                """
+                INSERT OR REPLACE INTO chunk_embeddings (
+                    chunk_id, model, dimension, vector_blob, text_hash, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                payload,
+            )
+
+    def count_chunk_embeddings(self) -> int:
+        with self._connect() as conn:
+            return self._count(conn, "chunk_embeddings")
+
+    def save_features_index_batch(self, entries: List[Dict[str, Any]]) -> None:
+        if not entries:
+            return
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            rows = [
+                (
+                    e["feature_key"],
+                    e.get("motorcycle_id"),
+                    e["brand"],
+                    e["model"],
+                    e.get("body_type_norm"),
+                    1 if e.get("abs_dual") else 0,
+                    1 if e.get("has_tft") else 0,
+                    1 if e.get("has_bluetooth") else 0,
+                    1 if e.get("has_quickshifter") else 0,
+                    1 if e.get("has_cruise_control") else 0,
+                    1 if e.get("has_traction_control") else 0,
+                    1 if e.get("has_usd_forks") else 0,
+                    1 if e.get("has_slipper_clutch") else 0,
+                    1 if e.get("has_led") else 0,
+                    1 if e.get("is_liquid_cooled") else 0,
+                    json.dumps(e.get("variant_names") or []),
+                    json.dumps(e.get("feature_tags") or []),
+                    e.get("updated_at") or now_iso,
+                )
+                for e in entries
+            ]
+            conn.executemany(
+                """
+                INSERT OR REPLACE INTO motorcycle_features_index (
+                    feature_key, motorcycle_id, brand, model, body_type_norm,
+                    abs_dual, has_tft, has_bluetooth, has_quickshifter,
+                    has_cruise_control, has_traction_control, has_usd_forks,
+                    has_slipper_clutch, has_led, is_liquid_cooled,
+                    variant_names_json, feature_tags_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                rows,
+            )
+
+    def load_features_index(self) -> Dict[str, Dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM motorcycle_features_index").fetchall()
+        out: Dict[str, Dict[str, Any]] = {}
+        for r in rows:
+            try:
+                vnames = json.loads(r["variant_names_json"] or "[]")
+            except Exception:
+                vnames = []
+            try:
+                ftags = json.loads(r["feature_tags_json"] or "[]")
+            except Exception:
+                ftags = []
+            out[str(r["feature_key"])] = {
+                "feature_key": r["feature_key"],
+                "motorcycle_id": r["motorcycle_id"],
+                "brand": r["brand"],
+                "model": r["model"],
+                "body_type_norm": r["body_type_norm"],
+                "abs_dual": bool(r["abs_dual"]),
+                "has_tft": bool(r["has_tft"]),
+                "has_bluetooth": bool(r["has_bluetooth"]),
+                "has_quickshifter": bool(r["has_quickshifter"]),
+                "has_cruise_control": bool(r["has_cruise_control"]),
+                "has_traction_control": bool(r["has_traction_control"]),
+                "has_usd_forks": bool(r["has_usd_forks"]),
+                "has_slipper_clutch": bool(r["has_slipper_clutch"]),
+                "has_led": bool(r["has_led"]),
+                "is_liquid_cooled": bool(r["is_liquid_cooled"]),
+                "variant_names": vnames if isinstance(vnames, list) else [],
+                "feature_tags": ftags if isinstance(ftags, list) else [],
+            }
+        return out
+
     def get_metadata(self, key: str) -> Optional[str]:
         with self._connect() as conn:
             row = conn.execute("SELECT value FROM app_metadata WHERE key = ?", (key,)).fetchone()
@@ -850,6 +1043,8 @@ class SQLiteMotoRepository:
                 "chunks_count": self._count(conn, "review_chunks"),
                 "image_cache_count": self._count(conn, "image_cache"),
                 "variants_count": self._count(conn, "motorcycle_variants"),
+                "semantic_embeddings_count": self._count(conn, "chunk_embeddings"),
+                "features_indexed_count": self._count(conn, "motorcycle_features_index"),
             }
 
 

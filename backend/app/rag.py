@@ -8,16 +8,29 @@ import math
 import re
 import time
 from collections import OrderedDict
+from datetime import datetime, timezone
 from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 
 import httpx
 from google import genai
+from google.genai import types
 
 from .config import settings
 from .db import sqlite_repo
-from .embeddings import independent_vector_engine
+from .embeddings import (
+    VECTOR_DIMENSION,
+    build_enriched_text,
+    compute_text_hash,
+    independent_vector_engine,
+)
 from .images import motorcycle_image_resolver
-from .schemas import MotorcycleBrief, MotorcycleSpecs, Source
+from .schemas import (
+    MotorcycleBrief,
+    MotorcycleSpecs,
+    MotorcycleVariant,
+    SemanticIndexResponse,
+    Source,
+)
 
 STOP_WORDS = {
     "a", "about", "above", "after", "all", "am", "an", "and", "any", "are", "as", "at", "be",
@@ -156,6 +169,8 @@ class HybridMotoStore:
 
     def __init__(self) -> None:
         self.specs_map: Dict[str, MotorcycleSpecs] = {}
+        self.features_map: Dict[str, Dict[str, Any]] = {}
+        self.variants_by_model: Dict[str, List[MotorcycleVariant]] = {}
         self.motorcycles: List[MotorcycleBrief] = []
         self.chunks: List[Dict[str, Any]] = []
         self.chunks_by_id: Dict[str, Dict[str, Any]] = {}
@@ -179,6 +194,7 @@ class HybridMotoStore:
         self._schema_fields: List[str] = []
         self._schema_field_types: Dict[str, str] = {}
         self._metric_checked = False
+        self._pinecone_semantic_synced = False
         self._last_known_record_count = 0
         self._sync_in_progress = False
         self._last_error: Optional[str] = None
@@ -316,12 +332,164 @@ class HybridMotoStore:
             "schema_fields": self._schema_fields,
             "total_record_count": self._last_known_record_count,
             "synced": (self._last_known_record_count >= expected) if expected > 0 else self._last_known_record_count > 0,
+            "semantic_synced": self._pinecone_semantic_synced,
             "sync_in_progress": self._sync_in_progress,
             **({"last_error": self._last_error} if self._last_error else {}),
         }
 
+    def _feature_key(self, brand: Optional[str], model: Optional[str]) -> str:
+        return f"{(brand or '').strip().lower()}::{(model or '').strip().lower()}"
+
+    def get_features_for(self, brand: Optional[str], model: Optional[str]) -> Dict[str, Any]:
+        if not brand or not model:
+            return {}
+        key = self._feature_key(brand, model)
+        exact = self.features_map.get(key)
+        if exact:
+            return exact
+        b_low, m_low = brand.strip().lower(), model.strip().lower()
+        for k, v in self.features_map.items():
+            if b_low in k and m_low in k:
+                return v
+        return {}
+
+    def _features_dict_for(self, brand: Optional[str], model: Optional[str]) -> Dict[str, Any]:
+        return self.get_features_for(brand, model)
+
+    def _extract_structured_features(
+        self,
+        brand: str,
+        model: str,
+        specs: Optional[MotorcycleSpecs],
+        model_chunks: List[Dict[str, Any]],
+        variants: List[MotorcycleVariant],
+        motorcycle_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        parts: List[str] = []
+        if specs:
+            parts.extend([
+                str(specs.variant or ""),
+                str(specs.body_type or ""),
+                str(specs.transmission or ""),
+                str(specs.abs_channels or ""),
+            ])
+        for c in model_chunks:
+            parts.append(str(c.get("variant") or ""))
+            parts.append(str(c.get("text") or ""))
+        variant_names: List[str] = []
+        for v in variants:
+            if v.variant_name and v.variant_name not in variant_names:
+                variant_names.append(v.variant_name)
+            parts.extend([
+                str(v.variant_name or ""),
+                str(v.abs_channels or ""),
+                str(v.instrument_cluster or ""),
+                str(v.wheel_type or ""),
+                " ".join(v.key_features or []),
+                " ".join(v.diff_from_base or []),
+            ])
+        corpus = " ".join(parts).lower()
+
+        abs_dual = bool(
+            (specs and specs.abs_channels and "dual" in specs.abs_channels.lower())
+            or re.search(r"\bdual[-\s]?(?:channel)?\s*abs\b", corpus)
+            or any(v.abs_channels and "dual" in v.abs_channels.lower() for v in variants)
+        )
+        has_tft = bool(re.search(r"\btft\b|full[-\s]?colour\s*display|color\s*display", corpus))
+        has_bluetooth = bool(
+            (specs and (specs.bluetooth_yn or "").lower() == "yes")
+            or re.search(r"\b(bluetooth|turn[-\s]?by[-\s]?turn|smartxonnect|y-connect|myyamaha|ride connect)\b", corpus)
+        )
+        has_quickshifter = bool(re.search(r"\b(quickshifter|quick[-\s]?shifter|bi[-\s]?directional\s*shifter)\b", corpus))
+        has_cruise_control = bool(re.search(r"\bcruise\s*control\b", corpus))
+        has_traction_control = bool(re.search(r"\b(traction\s*control|tcs|mtc|cornering\s*abs|wheelie\s*control)\b", corpus))
+        has_usd_forks = bool(re.search(r"\b(usd|upside[-\s]?down|inverted\s*(?:front\s*)?fork)\b", corpus))
+        has_slipper_clutch = bool(re.search(r"\b(slipper\s*clutch|assist\s*(?:&|and)\s*slipper)\b", corpus))
+        has_led = bool(
+            (specs and (specs.led_lighting_yn or "").lower() == "yes")
+            or re.search(r"\b(all[-\s]?led|led\s*headlight|led\s*drl|led\s*lighting)\b", corpus)
+        )
+        is_liquid_cooled = bool(re.search(r"\bliquid[-\s]?cooled\b", corpus))
+
+        feature_tags: List[str] = []
+        if abs_dual:
+            feature_tags.append("Dual-Channel ABS")
+        if has_tft:
+            feature_tags.append("TFT Display")
+        if has_bluetooth:
+            feature_tags.append("Bluetooth Connectivity")
+        if has_quickshifter:
+            feature_tags.append("Quickshifter")
+        if has_cruise_control:
+            feature_tags.append("Cruise Control")
+        if has_traction_control:
+            feature_tags.append("Traction Control")
+        if has_usd_forks:
+            feature_tags.append("USD Forks")
+        if has_slipper_clutch:
+            feature_tags.append("Slipper Clutch")
+        if has_led:
+            feature_tags.append("LED Lighting")
+        if is_liquid_cooled:
+            feature_tags.append("Liquid-Cooled")
+
+        btype_norm = ((specs.body_type if specs else None) or (model_chunks[0].get("body_type") if model_chunks else None) or "Motorcycle").strip()
+        return {
+            "feature_key": self._feature_key(brand, model),
+            "motorcycle_id": motorcycle_id or (model_chunks[0].get("motorcycle_id") if model_chunks else None),
+            "brand": brand,
+            "model": model,
+            "body_type_norm": btype_norm,
+            "abs_dual": abs_dual,
+            "has_tft": has_tft,
+            "has_bluetooth": has_bluetooth,
+            "has_quickshifter": has_quickshifter,
+            "has_cruise_control": has_cruise_control,
+            "has_traction_control": has_traction_control,
+            "has_usd_forks": has_usd_forks,
+            "has_slipper_clutch": has_slipper_clutch,
+            "has_led": has_led,
+            "is_liquid_cooled": is_liquid_cooled,
+            "variant_names": variant_names,
+            "feature_tags": feature_tags,
+        }
+
+    def _rebuild_features_index(self) -> None:
+        chunks_by_key: Dict[str, List[Dict[str, Any]]] = {}
+        brand_model_pairs: Dict[str, Tuple[str, str, Optional[str]]] = {}
+
+        for c in self.chunks:
+            b = str(c.get("brand") or "").strip()
+            m = str(c.get("model") or "").strip()
+            if not b or not m:
+                continue
+            fkey = self._feature_key(b, m)
+            chunks_by_key.setdefault(fkey, []).append(c)
+            if fkey not in brand_model_pairs:
+                brand_model_pairs[fkey] = (b, m, c.get("motorcycle_id"))
+
+        for sp in self.specs_map.values():
+            fkey = self._feature_key(sp.brand, sp.model)
+            if fkey not in brand_model_pairs:
+                brand_model_pairs[fkey] = (sp.brand, sp.model, None)
+
+        entries: List[Dict[str, Any]] = []
+        self.features_map = {}
+        for fkey, (b, m, mid) in brand_model_pairs.items():
+            sp = self.find_specs(b, m)
+            mchunks = chunks_by_key.get(fkey, [])
+            mvars = self.variants_by_model.get(fkey, [])
+            feat = self._extract_structured_features(b, m, sp, mchunks, mvars, mid)
+            self.features_map[fkey] = feat
+            entries.append(feat)
+
+        if entries:
+            sqlite_repo.save_features_index_batch(entries)
+
     def load_data(self) -> None:
         self.specs_map.clear()
+        self.features_map.clear()
+        self.variants_by_model.clear()
         self.chunks.clear()
         self.chunks_by_id.clear()
         self.inverted.clear()
@@ -331,11 +499,17 @@ class HybridMotoStore:
         motorcycle_image_resolver.reload_from_db()
         self.specs_map = sqlite_repo.load_all_specs()
         self.chunks = sqlite_repo.load_all_chunks()
+        self.variants_by_model = sqlite_repo.load_all_variants_grouped()
         for rec in self.chunks:
             cid = rec.get("chunk_id")
             if cid:
                 self.chunks_by_id[cid] = rec
 
+        self._rebuild_features_index()
+        cached_sem = sqlite_repo.load_chunk_embeddings()
+        if cached_sem:
+            independent_vector_engine.load_semantic_vectors(cached_sem)
+        self._pinecone_semantic_synced = bool(sqlite_repo.get_metadata("pinecone_semantic_model"))
         self._rebuild_bm25_and_catalog()
 
     def _specs_dict_for(self, brand: Optional[str], model: Optional[str]) -> Dict[str, Any]:
@@ -349,7 +523,9 @@ class HybridMotoStore:
         total_len = 0
 
         for idx, rec in enumerate(self.chunks):
-            txt = f"{rec.get('brand', '')} {rec.get('model', '')} {rec.get('variant', '')} {rec.get('body_type', '')} {rec.get('text', '')}"
+            sp_dict = self._specs_dict_for(rec.get("brand"), rec.get("model"))
+            ft_dict = self._features_dict_for(rec.get("brand"), rec.get("model"))
+            txt = build_enriched_text(rec, sp_dict, ft_dict)
             toks = _tokenize(txt)
             self.doc_lengths.append(len(toks))
             total_len += len(toks)
@@ -386,7 +562,11 @@ class HybridMotoStore:
                 )
         self.motorcycles = sorted(seen.values(), key=lambda m: (m.brand or "", m.model or ""))
         if rebuild_vectors:
-            independent_vector_engine.build(self.chunks, self._specs_dict_for)
+            independent_vector_engine.build(
+                self.chunks,
+                self._specs_dict_for,
+                find_features_dict=self._features_dict_for,
+            )
 
     def find_specs(self, brand: Optional[str], model: Optional[str]) -> Optional[MotorcycleSpecs]:
         if not brand or not model:
@@ -400,6 +580,98 @@ class HybridMotoStore:
                 return v
         return None
 
+    def _refresh_model_features(
+        self,
+        brand: str,
+        model: str,
+        specs: Optional[MotorcycleSpecs],
+        motorcycle_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        fkey = self._feature_key(brand, model)
+        self.variants_by_model[fkey] = sqlite_repo.get_variants(motorcycle_id, brand, model)
+        model_chunks = [
+            c
+            for c in self.chunks
+            if (c.get("brand") or "").strip().lower() == brand.strip().lower()
+            and (c.get("model") or "").strip().lower() == model.strip().lower()
+        ]
+        feat = self._extract_structured_features(
+            brand, model, specs, model_chunks, self.variants_by_model.get(fkey, []), motorcycle_id
+        )
+        self.features_map[fkey] = feat
+        sqlite_repo.save_features_index_batch([feat])
+        return feat
+
+    def _embed_and_persist_semantic_chunks(self, recs: List[Dict[str, Any]]) -> Dict[str, List[float]]:
+        if not recs or not settings.gemini_api_key:
+            return {}
+        texts: List[str] = []
+        hashes: List[str] = []
+        cids: List[str] = []
+        for rec in recs:
+            cid = str(rec.get("chunk_id") or "")
+            if not cid:
+                continue
+            sp_dict = self._specs_dict_for(rec.get("brand"), rec.get("model"))
+            ft_dict = self._features_dict_for(rec.get("brand"), rec.get("model"))
+            enriched = build_enriched_text(rec, sp_dict, ft_dict)
+            cids.append(cid)
+            texts.append(enriched)
+            hashes.append(compute_text_hash(enriched))
+
+        if not texts:
+            return {}
+
+        vecs = independent_vector_engine.embed_semantic_batch(
+            texts,
+            task_type="RETRIEVAL_DOCUMENT",
+            api_key=settings.gemini_api_key,
+        )
+        if not vecs or len(vecs) != len(cids):
+            return {}
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        model_name = independent_vector_engine._semantic_model
+        db_items: List[Tuple[str, str, int, List[float], str, str]] = []
+        mem_items: Dict[str, Tuple[str, List[float]]] = {}
+        out: Dict[str, List[float]] = {}
+        for cid, vec, th in zip(cids, vecs, hashes):
+            db_items.append((cid, model_name, VECTOR_DIMENSION, vec, th, now_iso))
+            mem_items[cid] = (th, vec)
+            out[cid] = vec
+
+        sqlite_repo.save_chunk_embeddings_batch(db_items)
+        independent_vector_engine.upsert_semantic_vectors(mem_items)
+        return out
+
+    def _chunk_metadata_payload(
+        self,
+        rec: Dict[str, Any],
+        specs: Optional[MotorcycleSpecs],
+        feat: Optional[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        ft = feat or {}
+        return {
+            "motorcycle_id": rec.get("motorcycle_id") or "",
+            "brand": rec.get("brand") or (specs.brand if specs else "") or "",
+            "model": rec.get("model") or (specs.model if specs else "") or "",
+            "body_type": (specs.body_type if specs else None) or rec.get("body_type") or "Motorcycle",
+            "price": float(specs.ex_showroom_price_inr or 0) if specs else 0.0,
+            "engine_cc": float(specs.engine_cc or 0) if specs else 0.0,
+            "power_bhp": float(specs.power_bhp or 0) if specs else 0.0,
+            "mileage_kmpl": float(specs.mileage_kmpl or 0) if specs else 0.0,
+            "seat_height_mm": float(specs.seat_height_mm or 0) if specs else 0.0,
+            "kerb_weight_kg": float(specs.kerb_weight_kg or 0) if specs else 0.0,
+            "abs_dual": bool(ft.get("abs_dual") or (specs and "dual" in (specs.abs_channels or "").lower())),
+            "has_tft": bool(ft.get("has_tft")),
+            "has_bluetooth": bool(ft.get("has_bluetooth")),
+            "has_quickshifter": bool(ft.get("has_quickshifter")),
+            "has_cruise_control": bool(ft.get("has_cruise_control")),
+            "has_traction_control": bool(ft.get("has_traction_control")),
+            "has_usd_forks": bool(ft.get("has_usd_forks")),
+            "has_slipper_clutch": bool(ft.get("has_slipper_clutch")),
+        }
+
     def upsert_motorcycle(
         self,
         motorcycle_id: str,
@@ -408,7 +680,7 @@ class HybridMotoStore:
         oem_url: str,
         verified_at: str,
     ) -> int:
-        """Idempotently upsert a newly discovered motorcycle into SQLite, BM25, local vector engine & Pinecone."""
+        """Idempotently upsert a newly discovered motorcycle into SQLite, BM25, vector engine & Pinecone."""
         spec_key = sqlite_repo.upsert_spec(specs)
         key = f"{specs.brand.lower()}::{specs.model.lower()}"
         self.specs_map[key] = specs
@@ -436,18 +708,25 @@ class HybridMotoStore:
             sqlite_repo.upsert_chunk(rec)
             touched_recs.append(self.chunks_by_id[cid])
 
+        self._refresh_model_features(specs.brand, specs.model, specs, motorcycle_id)
         self._rebuild_bm25_and_catalog(rebuild_vectors=False)
         if touched_recs:
-            independent_vector_engine.upsert_records(touched_recs, self._specs_dict_for)
+            independent_vector_engine.upsert_records(
+                touched_recs,
+                self._specs_dict_for,
+                find_features_dict=self._features_dict_for,
+            )
+            self._embed_and_persist_semantic_chunks(touched_recs)
+
         for m in self.motorcycles:
             if m.motorcycle_id == motorcycle_id:
                 m.official_source_url = oem_url
                 m.last_verified_at = verified_at
                 sqlite_repo.upsert_motorcycle(m, spec_key)
 
-        if self.pinecone_active:
+        if self.pinecone_active and touched_recs:
             try:
-                self._upsert_pinecone_chunks(motorcycle_id, specs, review_snippets)
+                self._upsert_pinecone_records(touched_recs)
             except Exception as exc:
                 self._last_error = str(exc)
         self.query_cache.invalidate_all()
@@ -481,12 +760,19 @@ class HybridMotoStore:
             self.chunks_by_id[cid].update(rec)
 
         sqlite_repo.upsert_chunk(rec)
+        self._refresh_model_features(brand, model, specs, safe_mid)
         self._rebuild_bm25_and_catalog(rebuild_vectors=False)
-        independent_vector_engine.upsert_records([self.chunks_by_id[cid]], self._specs_dict_for)
+        touched = [self.chunks_by_id[cid]]
+        independent_vector_engine.upsert_records(
+            touched,
+            self._specs_dict_for,
+            find_features_dict=self._features_dict_for,
+        )
+        self._embed_and_persist_semantic_chunks(touched)
 
-        if self.pinecone_active and specs:
+        if self.pinecone_active:
             try:
-                self._upsert_pinecone_chunks(f"{safe_mid}_variants", specs, [summary_text])
+                self._upsert_pinecone_records(touched)
             except Exception as exc:
                 self._last_error = str(exc)
         self.query_cache.invalidate_all()
@@ -496,8 +782,23 @@ class HybridMotoStore:
         cached = self.embedding_cache.get(key)
         if cached is not None:
             return cached
-        vec = independent_vector_engine.embed_text(text, specs.model_dump() if specs else None)
+        sp_dict = specs.model_dump() if specs else None
+        if sp_dict and specs:
+            sp_dict["_features"] = self._features_dict_for(specs.brand, specs.model)
+        vec = independent_vector_engine.embed_text(text, sp_dict)
         self.embedding_cache.set(key, vec)
+        return vec
+
+    def _embed_semantic_query_cached(self, query: str) -> Optional[List[float]]:
+        if not settings.gemini_api_key or not independent_vector_engine.has_semantic_vectors():
+            return None
+        key = f"sem_q::{query.strip().lower()}"
+        cached = self.embedding_cache.get(key)
+        if cached is not None:
+            return cached
+        vec = independent_vector_engine.embed_semantic_query(query, api_key=settings.gemini_api_key)
+        if vec:
+            self.embedding_cache.set(key, vec)
         return vec
 
     def _build_document_payload(
@@ -531,6 +832,165 @@ class HybridMotoStore:
             doc["chunk_text"] = doc_text
         return doc
 
+    def _upsert_pinecone_records(
+        self,
+        recs: List[Dict[str, Any]],
+        prefer_semantic: bool = False,
+    ) -> int:
+        if not recs or not self.pinecone_active:
+            return 0
+        index = self._init_pinecone()
+        upserted = 0
+        batch_size = 90 if self._is_document_index else 100
+        send_sparse = self._index_metric == "dotproduct"
+        use_semantic = prefer_semantic or self._pinecone_semantic_synced
+
+        for i in range(0, len(recs), batch_size):
+            batch = recs[i : i + batch_size]
+            if self._is_document_index:
+                docs = []
+                for rec in batch:
+                    cid = str(rec.get("chunk_id") or "")
+                    specs = self.find_specs(rec.get("brand"), rec.get("model"))
+                    feat = self.get_features_for(rec.get("brand"), rec.get("model"))
+                    doc_txt = build_enriched_text(
+                        rec, specs.model_dump() if specs else None, feat
+                    )
+                    sem_vec = independent_vector_engine.get_semantic_vector(cid) if use_semantic else None
+                    values = sem_vec if sem_vec else self._embed_text(doc_txt, specs)
+                    docs.append(
+                        self._build_document_payload(
+                            cid,
+                            doc_txt,
+                            values,
+                            self._chunk_metadata_payload(rec, specs, feat),
+                        )
+                    )
+                if docs:
+                    index.documents.upsert(namespace=settings.pinecone_namespace, documents=docs)
+                    upserted += len(docs)
+            else:
+                vectors = []
+                for rec in batch:
+                    cid = str(rec.get("chunk_id") or "")
+                    specs = self.find_specs(rec.get("brand"), rec.get("model"))
+                    feat = self.get_features_for(rec.get("brand"), rec.get("model"))
+                    doc_txt = build_enriched_text(
+                        rec, specs.model_dump() if specs else None, feat
+                    )
+                    sem_vec = independent_vector_engine.get_semantic_vector(cid) if use_semantic else None
+                    values = sem_vec if sem_vec else self._embed_text(doc_txt, specs)
+                    vec_item: Dict[str, Any] = {
+                        "id": cid,
+                        "values": values,
+                        "metadata": self._chunk_metadata_payload(rec, specs, feat),
+                    }
+                    if send_sparse:
+                        vec_item["sparse_values"] = _sparse_vector(doc_txt)
+                    vectors.append(vec_item)
+                if vectors:
+                    index.upsert(vectors=vectors, namespace=settings.pinecone_namespace)
+                    upserted += len(vectors)
+        return upserted
+
+    def index_semantic_embeddings(
+        self,
+        batch_limit: int = 500,
+        force_reembed: bool = False,
+        sync_pinecone: bool = True,
+    ) -> SemanticIndexResponse:
+        total_chunks = len(self.chunks)
+        if not settings.gemini_api_key:
+            return SemanticIndexResponse(
+                status="skipped_no_api_key",
+                model=independent_vector_engine._semantic_model,
+                dimension=VECTOR_DIMENSION,
+                newly_embedded=0,
+                total_semantic_embeddings=len(independent_vector_engine._semantic_vectors),
+                total_chunks=total_chunks,
+                pinecone_synced=0,
+                features_indexed=len(self.features_map),
+                message="GEMINI_API_KEY is required on the backend to generate gemini-embedding-2 semantic vectors.",
+            )
+
+        pending: List[Tuple[Dict[str, Any], str, str]] = []
+        for rec in self.chunks:
+            cid = str(rec.get("chunk_id") or "")
+            if not cid:
+                continue
+            sp_dict = self._specs_dict_for(rec.get("brand"), rec.get("model"))
+            ft_dict = self._features_dict_for(rec.get("brand"), rec.get("model"))
+            enriched = build_enriched_text(rec, sp_dict, ft_dict)
+            th = compute_text_hash(enriched)
+            existing_hash = independent_vector_engine.get_semantic_hash(cid)
+            if force_reembed or not existing_hash or existing_hash != th or not independent_vector_engine.get_semantic_vector(cid):
+                pending.append((rec, enriched, th))
+            if len(pending) >= batch_limit:
+                break
+
+        newly_embedded = 0
+        embedded_recs: List[Dict[str, Any]] = []
+        chunk_batch_size = 40
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        for i in range(0, len(pending), chunk_batch_size):
+            sub = pending[i : i + chunk_batch_size]
+            texts = [item[1] for item in sub]
+            vecs = independent_vector_engine.embed_semantic_batch(
+                texts,
+                task_type="RETRIEVAL_DOCUMENT",
+                api_key=settings.gemini_api_key,
+            )
+            if not vecs or len(vecs) != len(sub):
+                break
+            model_name = independent_vector_engine._semantic_model
+            db_items: List[Tuple[str, str, int, List[float], str, str]] = []
+            mem_items: Dict[str, Tuple[str, List[float]]] = {}
+            for (rec, _enriched, th), vec in zip(sub, vecs):
+                cid = str(rec["chunk_id"])
+                db_items.append((cid, model_name, VECTOR_DIMENSION, vec, th, now_iso))
+                mem_items[cid] = (th, vec)
+                embedded_recs.append(rec)
+                newly_embedded += 1
+            sqlite_repo.save_chunk_embeddings_batch(db_items)
+            independent_vector_engine.upsert_semantic_vectors(mem_items)
+
+        pc_synced = 0
+        if sync_pinecone and self.pinecone_active:
+            target_recs = embedded_recs
+            # If semantic coverage now spans >= 90% of corpus and Pinecone wasn't marked semantic yet, sync all semantic vectors
+            sem_count = len(independent_vector_engine._semantic_vectors)
+            if not self._pinecone_semantic_synced and total_chunks > 0 and sem_count >= int(total_chunks * 0.9):
+                target_recs = [
+                    r for r in self.chunks if independent_vector_engine.get_semantic_vector(str(r.get("chunk_id") or ""))
+                ]
+            if target_recs:
+                try:
+                    pc_synced = self._upsert_pinecone_records(target_recs, prefer_semantic=True)
+                    if sem_count >= int(max(1, total_chunks) * 0.9):
+                        self._pinecone_semantic_synced = True
+                        sqlite_repo.set_metadata("pinecone_semantic_model", independent_vector_engine._semantic_model)
+                    self.refresh_pinecone_count()
+                except Exception as exc:
+                    self._last_error = str(exc)
+
+        self.query_cache.invalidate_all()
+        total_sem = len(independent_vector_engine._semantic_vectors)
+        return SemanticIndexResponse(
+            status="completed",
+            model=independent_vector_engine._semantic_model,
+            dimension=VECTOR_DIMENSION,
+            newly_embedded=newly_embedded,
+            total_semantic_embeddings=total_sem,
+            total_chunks=total_chunks,
+            pinecone_synced=pc_synced,
+            features_indexed=len(self.features_map),
+            message=(
+                f"Embedded {newly_embedded} chunks with {independent_vector_engine._semantic_model} "
+                f"({total_sem}/{total_chunks} total semantic coverage; {pc_synced} Pinecone records synced)."
+            ),
+        )
+
     def ensure_pinecone_corpus_synced(self) -> int:
         if self._sync_in_progress or not self.chunks or not self.pinecone_active:
             return 0
@@ -562,63 +1022,12 @@ class HybridMotoStore:
             if ns_count >= len(self.chunks):
                 return 0
 
-            upserted = 0
-            batch_size = 90 if self._is_document_index else 100
-            send_sparse = self._index_metric == "dotproduct"
-
-            for i in range(0, len(self.chunks), batch_size):
-                batch = self.chunks[i : i + batch_size]
-                if self._is_document_index:
-                    docs = []
-                    for rec in batch:
-                        specs = self.find_specs(rec.get("brand"), rec.get("model"))
-                        doc_txt = f"{rec.get('brand', '')} {rec.get('model', '')} {rec.get('variant', '')} {(specs.body_type if specs else None) or rec.get('body_type', '')} {rec.get('text', '')}"
-                        values = self._embed_text(doc_txt, specs)
-                        docs.append(
-                            self._build_document_payload(
-                                str(rec.get("chunk_id")),
-                                doc_txt,
-                                values,
-                                {
-                                    "motorcycle_id": rec.get("motorcycle_id") or "",
-                                    "brand": rec.get("brand") or "",
-                                    "model": rec.get("model") or "",
-                                    "body_type": (specs.body_type if specs else None) or rec.get("body_type") or "Motorcycle",
-                                    "price": float(specs.ex_showroom_price_inr or 0) if specs else 0.0,
-                                    "engine_cc": float(specs.engine_cc or 0) if specs else 0.0,
-                                    "power_bhp": float(specs.power_bhp or 0) if specs else 0.0,
-                                    "abs_dual": "dual" in (specs.abs_channels or "").lower() if specs else False,
-                                },
-                            )
-                        )
-                    if docs:
-                        index.documents.upsert(namespace=settings.pinecone_namespace, documents=docs)
-                        upserted += len(docs)
-                else:
-                    vectors = []
-                    for rec in batch:
-                        specs = self.find_specs(rec.get("brand"), rec.get("model"))
-                        doc_txt = f"{rec.get('brand', '')} {rec.get('model', '')} {rec.get('variant', '')} {(specs.body_type if specs else None) or rec.get('body_type', '')} {rec.get('text', '')}"
-                        vec_item: Dict[str, Any] = {
-                            "id": rec.get("chunk_id"),
-                            "values": self._embed_text(doc_txt, specs),
-                            "metadata": {
-                                "motorcycle_id": rec.get("motorcycle_id") or "",
-                                "brand": rec.get("brand") or "",
-                                "model": rec.get("model") or "",
-                                "body_type": (specs.body_type if specs else None) or rec.get("body_type") or "Motorcycle",
-                                "price": float(specs.ex_showroom_price_inr or 0) if specs else 0.0,
-                                "engine_cc": float(specs.engine_cc or 0) if specs else 0.0,
-                                "power_bhp": float(specs.power_bhp or 0) if specs else 0.0,
-                                "abs_dual": "dual" in (specs.abs_channels or "").lower() if specs else False,
-                            },
-                        }
-                        if send_sparse:
-                            vec_item["sparse_values"] = _sparse_vector(doc_txt)
-                        vectors.append(vec_item)
-                    if vectors:
-                        index.upsert(vectors=vectors, namespace=settings.pinecone_namespace)
-                        upserted += len(vectors)
+            sem_count = len(independent_vector_engine._semantic_vectors)
+            prefer_sem = sem_count >= int(max(1, len(self.chunks)) * 0.9)
+            upserted = self._upsert_pinecone_records(self.chunks, prefer_semantic=prefer_sem)
+            if prefer_sem and upserted > 0:
+                self._pinecone_semantic_synced = True
+                sqlite_repo.set_metadata("pinecone_semantic_model", independent_vector_engine._semantic_model)
 
             self.refresh_pinecone_count()
             return upserted
@@ -634,62 +1043,20 @@ class HybridMotoStore:
         specs: MotorcycleSpecs,
         snippets: List[str],
     ) -> None:
-        index = self._init_pinecone()
-        send_sparse = self._index_metric == "dotproduct"
-
-        if self._is_document_index:
-            docs = []
-            for idx, snippet in enumerate(snippets):
-                cid = f"{motorcycle_id}_agent_{idx + 1}"
-                doc_txt = f"{specs.brand} {specs.model} {specs.body_type or 'Motorcycle'} {snippet}"
-                dense = self._embed_text(doc_txt, specs)
-                docs.append(
-                    self._build_document_payload(
-                        cid,
-                        doc_txt,
-                        dense,
-                        {
-                            "motorcycle_id": motorcycle_id,
-                            "brand": specs.brand,
-                            "model": specs.model,
-                            "body_type": specs.body_type or "Motorcycle",
-                            "price": float(specs.ex_showroom_price_inr or 0),
-                            "engine_cc": float(specs.engine_cc or 0),
-                            "power_bhp": float(specs.power_bhp or 0),
-                            "abs_dual": "dual" in (specs.abs_channels or "").lower(),
-                        },
-                    )
-                )
-            if docs:
-                index.documents.upsert(namespace=settings.pinecone_namespace, documents=docs)
-                self._last_known_record_count += len(docs)
-            return
-
-        vectors = []
-        for idx, snippet in enumerate(snippets):
-            cid = f"{motorcycle_id}_agent_{idx + 1}"
-            doc_txt = f"{specs.brand} {specs.model} {specs.body_type} {snippet}"
-            dense = self._embed_text(doc_txt, specs)
-            vec_item: Dict[str, Any] = {
-                "id": cid,
-                "values": dense,
-                "metadata": {
-                    "motorcycle_id": motorcycle_id,
-                    "brand": specs.brand,
-                    "model": specs.model,
-                    "body_type": specs.body_type or "Motorcycle",
-                    "price": float(specs.ex_showroom_price_inr or 0),
-                    "engine_cc": float(specs.engine_cc or 0),
-                    "seat_height_mm": float(specs.seat_height_mm or 800),
-                    "abs_dual": "dual" in (specs.abs_channels or "").lower(),
-                },
+        recs = [
+            {
+                "chunk_id": f"{motorcycle_id}_agent_{idx + 1}",
+                "motorcycle_id": motorcycle_id,
+                "brand": specs.brand,
+                "model": specs.model,
+                "variant": specs.variant or "Standard",
+                "body_type": specs.body_type or "Motorcycle",
+                "text": snippet,
             }
-            if send_sparse:
-                vec_item["sparse_values"] = _sparse_vector(doc_txt)
-            vectors.append(vec_item)
-        if vectors:
-            index.upsert(vectors=vectors, namespace=settings.pinecone_namespace)
-            self._last_known_record_count += len(vectors)
+            for idx, snippet in enumerate(snippets)
+        ]
+        upserted = self._upsert_pinecone_records(recs)
+        self._last_known_record_count += upserted
 
     def _query_pinecone_ids(
         self,
@@ -697,6 +1064,7 @@ class HybridMotoStore:
         pc_filter: Dict[str, Any],
         top_k: int,
         query_hint: Dict[str, Any],
+        semantic_q_vec: Optional[List[float]] = None,
     ) -> List[str]:
         index = self._init_pinecone()
         specs_hint = MotorcycleSpecs(
@@ -704,7 +1072,10 @@ class HybridMotoStore:
             model="",
             body_type=query_hint.get("body_type") or "",
         )
-        dense = self._embed_text(query, specs_hint if (specs_hint.brand or specs_hint.body_type) else None)
+        if self._pinecone_semantic_synced and semantic_q_vec is not None:
+            dense = semantic_q_vec
+        else:
+            dense = self._embed_text(query, specs_hint if (specs_hint.brand or specs_hint.body_type) else None)
 
         if self._is_document_index:
             score_by: List[Dict[str, Any]] = []
@@ -717,6 +1088,7 @@ class HybridMotoStore:
             else:
                 score_by.append({"type": "text", "field": "chunk_text", "query": query})
 
+            matches = []
             try:
                 res = index.documents.search(
                     namespace=settings.pinecone_namespace,
@@ -724,14 +1096,21 @@ class HybridMotoStore:
                     top_k=top_k,
                     filter=pc_filter or None,
                 )
+                matches = res.get("matches") if isinstance(res, dict) else getattr(res, "matches", []) or []
             except Exception:
-                res = index.documents.search(
-                    namespace=settings.pinecone_namespace,
-                    score_by=score_by,
-                    top_k=top_k,
-                )
+                matches = []
 
-            matches = res.get("matches") if isinstance(res, dict) else getattr(res, "matches", []) or []
+            if not matches and pc_filter:
+                try:
+                    res = index.documents.search(
+                        namespace=settings.pinecone_namespace,
+                        score_by=score_by,
+                        top_k=top_k,
+                    )
+                    matches = res.get("matches") if isinstance(res, dict) else getattr(res, "matches", []) or []
+                except Exception:
+                    matches = []
+
             ids: List[str] = []
             for m in matches:
                 mid = (
@@ -753,13 +1132,21 @@ class HybridMotoStore:
         if self._index_metric == "dotproduct":
             q_kwargs["sparse_vector"] = _sparse_vector(query)
 
+        matches = []
         try:
             pc_res = index.query(**q_kwargs)
+            matches = getattr(pc_res, "matches", []) or []
         except Exception:
-            q_kwargs.pop("filter", None)
-            pc_res = index.query(**q_kwargs)
+            matches = []
 
-        matches = getattr(pc_res, "matches", []) or []
+        if not matches and pc_filter:
+            q_kwargs.pop("filter", None)
+            try:
+                pc_res = index.query(**q_kwargs)
+                matches = getattr(pc_res, "matches", []) or []
+            except Exception:
+                matches = []
+
         return [str(m.id) for m in matches if getattr(m, "id", None)]
 
     KNOWN_NAKED_RE = re.compile(
@@ -967,6 +1354,8 @@ class HybridMotoStore:
         wants_quickshifter = bool(re.search(r"\b(quickshifter|quick[-\s]?shifter|bi[-\s]?directional)\b", q_low))
         wants_cruise = "cruise control" in q_low
         wants_tft = bool(re.search(r"\b(tft|bluetooth|turn[-\s]?by[-\s]?turn|navigation)\b", q_low))
+        wants_usd = bool(re.search(r"\b(usd|upside[-\s]?down|inverted\s*fork)\b", q_low))
+        wants_slipper_clutch = bool(re.search(r"\bslipper\s*clutch\b", q_low))
 
         if wants_dual_abs:
             criteria.append("Dual-Channel ABS")
@@ -978,6 +1367,10 @@ class HybridMotoStore:
             criteria.append("Cruise Control")
         if wants_tft:
             criteria.append("TFT / Connectivity")
+        if wants_usd:
+            criteria.append("USD Forks")
+        if wants_slipper_clutch:
+            criteria.append("Slipper Clutch")
 
         is_track_learning = bool(re.search(r"\b(learn|beginner|starter|first\s*track|forgiving)\b", q_low))
         pillion_comfort = bool(re.search(r"\b(pillion|two[-\s]?up|passenger|spouse|wife|family)\b", q_low))
@@ -1023,6 +1416,8 @@ class HybridMotoStore:
             "wants_quickshifter": wants_quickshifter,
             "wants_cruise": wants_cruise,
             "wants_tft": wants_tft,
+            "wants_usd": wants_usd,
+            "wants_slipper_clutch": wants_slipper_clutch,
             "criteria": criteria,
         }
 
@@ -1094,6 +1489,148 @@ class HybridMotoStore:
 
         return True
 
+    def rerank_candidates(
+        self,
+        query: str,
+        candidates: List[Tuple[Source, float]],
+        top_k: int,
+        props: Dict[str, Any],
+    ) -> Tuple[List[Source], str]:
+        """Second-stage Cross-Encoder Reranking: Pinecone bge-reranker-v2-m3 -> Gemini Flash Lite -> Local Cross-Encoder."""
+        if len(candidates) <= 1:
+            return [c[0] for c in candidates[:top_k]], "passthrough"
+
+        doc_texts: List[str] = []
+        for src, _rrf in candidates:
+            sp_dict = src.specs.model_dump() if src.specs else {}
+            ft_dict = self.get_features_for(src.brand, src.model)
+            rec_stub = {
+                "brand": src.brand,
+                "model": src.model,
+                "variant": src.variant,
+                "body_type": sp_dict.get("body_type") or "",
+                "text": src.snippet[:650],
+            }
+            doc_texts.append(build_enriched_text(rec_stub, sp_dict, ft_dict))
+
+        # Tier 1: Pinecone Hosted Cross-Encoder (bge-reranker-v2-m3)
+        if self.pinecone_active:
+            try:
+                self._init_pinecone()
+                docs_payload = [{"id": str(i), "text": txt} for i, txt in enumerate(doc_texts)]
+                rerank_res = self._pinecone_client.inference.rerank(
+                    model="bge-reranker-v2-m3",
+                    query=query,
+                    documents=docs_payload,
+                    top_n=min(top_k, len(candidates)),
+                    return_documents=False,
+                    parameters={"truncate": "END"},
+                )
+                rows = getattr(rerank_res, "data", None) or (rerank_res.get("data") if isinstance(rerank_res, dict) else [])
+                ordered: List[Source] = []
+                seen_idx = set()
+                for row in rows:
+                    r_idx = row.get("index") if isinstance(row, dict) else getattr(row, "index", None)
+                    if isinstance(r_idx, int) and 0 <= r_idx < len(candidates) and r_idx not in seen_idx:
+                        seen_idx.add(r_idx)
+                        ordered.append(candidates[r_idx][0])
+                if ordered:
+                    for i, (src, _) in enumerate(candidates):
+                        if len(ordered) >= top_k:
+                            break
+                        if i not in seen_idx:
+                            ordered.append(src)
+                    return ordered[:top_k], "pinecone:bge-reranker-v2-m3"
+            except Exception:
+                pass
+
+        # Tier 2: Gemini 3.1 Flash Lite Pairwise Listwise Reranker
+        if settings.gemini_api_key:
+            try:
+                client = genai.Client(
+                    api_key=settings.gemini_api_key.strip(),
+                    http_options={"headers": {"User-Agent": "aistudio-build"}},
+                )
+                numbered = "\n".join(f"[{i}] {txt[:420]}" for i, txt in enumerate(doc_texts[:16]))
+                prompt = (
+                    f"Rank the top {min(top_k, len(doc_texts[:16]))} motorcycles that BEST satisfy the rider query: \"{query}\".\n"
+                    "Consider exact body style, budget, engine displacement, required hardware features (ABS, quickshifter, cruise control, TFT, traction control), and road test fit.\n"
+                    f"Candidates:\n{numbered}\n\n"
+                    'Return strictly JSON: {"ranked_indices": [0, 1, ...]}'
+                )
+                res = client.models.generate_content(
+                    model="gemini-3.1-flash-lite",
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        temperature=0.0,
+                        response_mime_type="application/json",
+                    ),
+                )
+                parsed = json.loads((res.text or "{}").strip())
+                indices = parsed.get("ranked_indices") if isinstance(parsed, dict) else None
+                if isinstance(indices, list) and indices:
+                    ordered = []
+                    seen_idx = set()
+                    for r_idx in indices:
+                        if isinstance(r_idx, int) and 0 <= r_idx < len(candidates) and r_idx not in seen_idx:
+                            seen_idx.add(r_idx)
+                            ordered.append(candidates[r_idx][0])
+                    if ordered:
+                        for i, (src, _) in enumerate(candidates):
+                            if len(ordered) >= top_k:
+                                break
+                            if i not in seen_idx:
+                                ordered.append(src)
+                        return ordered[:top_k], "gemini:gemini-3.1-flash-lite"
+            except Exception:
+                pass
+
+        # Tier 3: Deterministic Local Cross-Encoder Interaction Scorer
+        q_norm = _normalize_query(query)
+        q_toks = _tokenize_query(q_norm) or _tokenize(q_norm)
+        q_bigrams = {f"{q_toks[i]}_{q_toks[i + 1]}" for i in range(len(q_toks) - 1)}
+        max_rrf = max((r for _, r in candidates), default=1.0) or 1.0
+
+        rescored: List[Tuple[float, Source]] = []
+        for idx, (src, rrf_val) in enumerate(candidates):
+            doc_low = doc_texts[idx].lower()
+            d_toks = _tokenize(doc_low)
+            d_set = set(d_toks)
+            d_bigrams = {f"{d_toks[i]}_{d_toks[i + 1]}" for i in range(len(d_toks) - 1)}
+
+            cov = (sum(1 for t in q_toks if t in d_set) / max(1, len(q_toks)))
+            bi_cov = (sum(1 for b in q_bigrams if b in d_bigrams) / max(1, len(q_bigrams))) if q_bigrams else 0.0
+
+            sp = src.specs
+            ft = self.get_features_for(src.brand, src.model)
+            align = 0.0
+            if props.get("budget_limit") and sp and sp.ex_showroom_price_inr:
+                align += 0.25 if sp.ex_showroom_price_inr <= props["budget_limit"] else -0.3
+            if props.get("wants_dual_abs"):
+                align += 0.22 if ft.get("abs_dual") else -0.35
+            if props.get("wants_quickshifter"):
+                align += 0.25 if ft.get("has_quickshifter") else -0.25
+            if props.get("wants_cruise"):
+                align += 0.25 if ft.get("has_cruise_control") else -0.25
+            if props.get("wants_tft"):
+                align += 0.20 if (ft.get("has_tft") or ft.get("has_bluetooth")) else -0.15
+            if props.get("wants_tcs"):
+                align += 0.22 if ft.get("has_traction_control") else -0.20
+            if props.get("wants_usd"):
+                align += 0.18 if ft.get("has_usd_forks") else -0.15
+            if props.get("wants_slipper_clutch"):
+                align += 0.18 if ft.get("has_slipper_clutch") else -0.15
+            if props.get("max_seat") and sp and sp.seat_height_mm:
+                align += 0.20 if sp.seat_height_mm <= props["max_seat"] else -0.25
+            if props.get("max_weight") and sp and sp.kerb_weight_kg:
+                align += 0.20 if sp.kerb_weight_kg <= props["max_weight"] else -0.25
+
+            cross_score = (0.45 * (rrf_val / max_rrf)) + (0.30 * cov) + (0.25 * bi_cov) + align
+            rescored.append((cross_score, src))
+
+        rescored.sort(key=lambda x: x[0], reverse=True)
+        return [s for _, s in rescored[:top_k]], "local-cross-encoder"
+
     def hybrid_search(
         self,
         query: str,
@@ -1101,15 +1638,26 @@ class HybridMotoStore:
         motorcycle_id: Optional[str] = None,
         body_type: Optional[str] = None,
         top_k: int = 6,
-    ) -> Tuple[List[Source], List[str], bool, str]:
+        rerank: bool = True,
+    ) -> Tuple[List[Source], List[str], bool, str, Optional[str], bool]:
+        sem_count = len(independent_vector_engine._semantic_vectors)
         cache_key = json.dumps(
-            {"v": 4, "q": query.strip().lower(), "b": brand, "m": motorcycle_id, "bt": body_type, "k": top_k},
+            {
+                "v": 5,
+                "q": query.strip().lower(),
+                "b": brand,
+                "m": motorcycle_id,
+                "bt": body_type,
+                "k": top_k,
+                "rr": rerank,
+                "sc": sem_count,
+            },
             sort_keys=True,
         )
         cached = self.query_cache.get(cache_key)
         if cached is not None:
-            sources, criteria, backend = cached
-            return sources, criteria, True, backend
+            sources, criteria, backend, reranker_used, sem_active = cached
+            return sources, criteria, True, backend, reranker_used, sem_active
 
         self.assert_pinecone_configured()
         props = self.extract_prompt_properties(query, body_type)
@@ -1139,6 +1687,7 @@ class HybridMotoStore:
             if not self._passes_hard_constraints(rec, specs, props, brand, body_type):
                 continue
 
+            feat = self.get_features_for(rec.get("brand"), rec.get("model"))
             price = specs.ex_showroom_price_inr if specs else None
             btype = ((specs.body_type if specs else None) or rec.get("body_type") or "").lower()
             brand_low = (rec.get("brand") or "").lower()
@@ -1158,8 +1707,11 @@ class HybridMotoStore:
 
             if budget_limit and price and price <= budget_limit:
                 score += 18.0
-            if props["wants_dual_abs"] and specs and specs.abs_channels:
-                score += 24.0 if "dual" in specs.abs_channels.lower() else -90.0
+            if props["wants_dual_abs"]:
+                if feat.get("abs_dual") or (specs and specs.abs_channels and "dual" in specs.abs_channels.lower()):
+                    score += 24.0
+                elif specs and specs.abs_channels:
+                    score -= 90.0
 
             if props["is_scooter"] and "scooter" in btype:
                 score += 65.0
@@ -1222,23 +1774,38 @@ class HybridMotoStore:
                 score += 24.0 if specs.kerb_weight_kg <= props["max_weight"] else -40.0
             if props["min_mileage"] and specs and specs.mileage_kmpl:
                 score += 24.0 if specs.mileage_kmpl >= props["min_mileage"] else -25.0
-            if props["wants_tcs"] and ("traction control" in chunk_low or "tcs" in chunk_low):
-                score += 18.0
-            if props["wants_quickshifter"] and "quickshifter" in chunk_low:
-                score += 18.0
-            if props["wants_cruise"] and "cruise" in chunk_low:
-                score += 18.0
+
+            # Structured feature alignment scoring
+            if props["wants_tcs"]:
+                score += 26.0 if (feat.get("has_traction_control") or "traction control" in chunk_low or "tcs" in chunk_low) else -12.0
+            if props["wants_quickshifter"]:
+                score += 28.0 if (feat.get("has_quickshifter") or "quickshifter" in chunk_low) else -14.0
+            if props["wants_cruise"]:
+                score += 28.0 if (feat.get("has_cruise_control") or "cruise" in chunk_low) else -14.0
+            if props["wants_tft"]:
+                score += 22.0 if (feat.get("has_tft") or feat.get("has_bluetooth")) else -8.0
+            if props.get("wants_usd"):
+                score += 20.0 if feat.get("has_usd_forks") else -8.0
+            if props.get("wants_slipper_clutch"):
+                score += 20.0 if feat.get("has_slipper_clutch") else -8.0
 
             if score > -30:
                 adjusted.append((idx, score))
 
         adjusted.sort(key=lambda x: x[1], reverse=True)
-        bm25_ranked_cids = [self.chunks[i].get("chunk_id") for i, _ in adjusted[:40] if self.chunks[i].get("chunk_id")]
+        bm25_ranked_cids = [self.chunks[i].get("chunk_id") for i, _ in adjusted[:45] if self.chunks[i].get("chunk_id")]
 
-        # Compulsory 3-Way RRF: BM25 + Local Independent 1024d Cosine + Pinecone
+        # 4-Way RRF: BM25 + Local Independent 1024d Cosine + True Semantic (gemini-embedding-2) + Pinecone
         rrf_scores: Dict[str, float] = {}
         for rank, cid in enumerate(bm25_ranked_cids):
             rrf_scores[cid] = rrf_scores.get(cid, 0.0) + 1.0 / (60.0 + rank + 1.0)
+
+        def _constraint_fn(rec: Dict[str, Any]) -> bool:
+            if motorcycle_id and rec.get("motorcycle_id") != motorcycle_id:
+                return False
+            return self._passes_hard_constraints(
+                rec, self.find_specs(rec.get("brand"), rec.get("model")), props, brand, body_type
+            )
 
         query_hint = {
             "brand": brand,
@@ -1248,33 +1815,66 @@ class HybridMotoStore:
             query,
             top_k=min(36, top_k * 5),
             query_specs=query_hint,
-            filter_fn=lambda rec: self._passes_hard_constraints(
-                rec, self.find_specs(rec.get("brand"), rec.get("model")), props, brand, body_type
-            ),
+            filter_fn=_constraint_fn,
         )
         for rank, m in enumerate(dense_local):
             cid = m.get("chunk_id")
             if cid:
-                rrf_scores[cid] = rrf_scores.get(cid, 0.0) + 1.1 / (60.0 + rank + 1.0)
+                rrf_scores[cid] = rrf_scores.get(cid, 0.0) + 1.05 / (60.0 + rank + 1.0)
+
+        semantic_q_vec = self._embed_semantic_query_cached(query)
+        semantic_active = False
+        if semantic_q_vec is not None:
+            sem_hits = independent_vector_engine.search_semantic(
+                semantic_q_vec,
+                top_k=min(36, top_k * 5),
+                filter_fn=_constraint_fn,
+            )
+            if sem_hits:
+                semantic_active = True
+                for rank, m in enumerate(sem_hits):
+                    cid = m.get("chunk_id")
+                    if cid:
+                        rrf_scores[cid] = rrf_scores.get(cid, 0.0) + 1.35 / (60.0 + rank + 1.0)
 
         pc_filter: Dict[str, Any] = {}
         if brand and brand != "All":
             pc_filter["brand"] = {"$eq": brand}
         if budget_limit:
             pc_filter["price"] = {"$lte": budget_limit}
+        if props.get("min_cc"):
+            pc_filter["engine_cc"] = {"$gte": props["min_cc"] * 0.9}
+        if props.get("max_cc"):
+            pc_filter.setdefault("engine_cc", {})["$lte"] = props["max_cc"] * 1.08
+        if props.get("max_seat"):
+            pc_filter["seat_height_mm"] = {"$lte": props["max_seat"]}
+        if props.get("max_weight"):
+            pc_filter["kerb_weight_kg"] = {"$lte": props["max_weight"]}
         if props["wants_dual_abs"]:
             pc_filter["abs_dual"] = {"$eq": True}
+        if props["wants_quickshifter"]:
+            pc_filter["has_quickshifter"] = {"$eq": True}
+        if props["wants_cruise"]:
+            pc_filter["has_cruise_control"] = {"$eq": True}
+        if props["wants_tcs"]:
+            pc_filter["has_traction_control"] = {"$eq": True}
 
-        pc_ids = self._query_pinecone_ids(query, pc_filter, min(30, top_k * 4), query_hint)
+        pc_ids = self._query_pinecone_ids(
+            query,
+            pc_filter,
+            min(30, top_k * 4),
+            query_hint,
+            semantic_q_vec=semantic_q_vec,
+        )
         for rank, cid in enumerate(pc_ids):
             if cid in self.chunks_by_id:
                 rrf_scores[cid] = rrf_scores.get(cid, 0.0) + 1.2 / (60.0 + rank + 1.0)
-        backend_mode = "pinecone+bm25+dense-1024d-rrf"
 
         fused_sorted = sorted(rrf_scores.items(), key=lambda x: x[1], reverse=True)
-        sources: List[Source] = []
+        candidate_pool_size = min(24, max(top_k * 4, 15)) if rerank else top_k
+        candidates: List[Tuple[Source, float]] = []
         seen_motos = set()
-        for cid, _ in fused_sorted:
+        for cid, rrf_val in fused_sorted:
             rec = self.chunks_by_id.get(cid)
             if not rec:
                 continue
@@ -1286,24 +1886,40 @@ class HybridMotoStore:
                 continue
             seen_motos.add(mid)
             yt_embed = format_youtube_embed(rec.get("youtube_url"))
-            sources.append(
-                Source(
-                    chunk_id=cid,
-                    motorcycle_id=rec.get("motorcycle_id"),
-                    brand=rec.get("brand"),
-                    model=rec.get("model"),
-                    variant=rec.get("variant"),
-                    youtube_url=yt_embed,
-                    image_url=motorcycle_image_resolver.get_cached(rec.get("brand"), rec.get("model"), yt_embed),
-                    snippet=rec.get("text", ""),
-                    specs=specs,
+            candidates.append(
+                (
+                    Source(
+                        chunk_id=cid,
+                        motorcycle_id=rec.get("motorcycle_id"),
+                        brand=rec.get("brand"),
+                        model=rec.get("model"),
+                        variant=rec.get("variant"),
+                        youtube_url=yt_embed,
+                        image_url=motorcycle_image_resolver.get_cached(rec.get("brand"), rec.get("model"), yt_embed),
+                        snippet=rec.get("text", ""),
+                        specs=specs,
+                    ),
+                    rrf_val,
                 )
             )
-            if len(sources) >= top_k:
+            if len(candidates) >= candidate_pool_size:
                 break
 
-        self.query_cache.set(cache_key, (sources, criteria, backend_mode))
-        return sources, criteria, False, backend_mode
+        reranker_used: Optional[str] = None
+        if rerank and len(candidates) > 1:
+            sources, reranker_used = self.rerank_candidates(query, candidates, top_k, props)
+        else:
+            sources = [s for s, _ in candidates[:top_k]]
+
+        backend_parts = ["pinecone", "bm25", "dense-1024d"]
+        if semantic_active:
+            backend_parts.insert(1, independent_vector_engine._semantic_model)
+        if reranker_used:
+            backend_parts.append(reranker_used)
+        backend_mode = "+".join(backend_parts)
+
+        self.query_cache.set(cache_key, (sources, criteria, backend_mode, reranker_used, semantic_active))
+        return sources, criteria, False, backend_mode, reranker_used, semantic_active
 
     def format_grounded_synthesis(self, question: str, sources: List[Source]) -> str:
         if not sources:

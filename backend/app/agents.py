@@ -144,21 +144,30 @@ class AgentOrchestrator:
             prior = " ".join(t.content for t in req.history[-2:] if t.role == "user")
             combined_q = f"{prior} | Follow-up: {combined_q}"
 
-        sources, criteria, cache_hit, backend = self.store.hybrid_search(
+        sources, criteria, cache_hit, backend, reranker_used, sem_active = self.store.hybrid_search(
             query=combined_q,
             top_k=req.top_k,
+            rerank=req.rerank,
         )
         tools_invoked = [
             "sql_spec_prefilter",
+            "structured_feature_index",
             "bm25_lexical",
             "independent_dense_1024d",
             "pinecone_vector_rrf",
         ]
+        if sem_active:
+            tools_invoked.append("gemini_embedding_2_semantic")
+        if reranker_used:
+            tools_invoked.append(f"cross_rerank:{reranker_used}")
 
         answer = ""
         if settings.gemini_api_key and sources:
             try:
-                client = genai.Client(api_key=settings.gemini_api_key)
+                client = genai.Client(
+                    api_key=settings.gemini_api_key,
+                    http_options={"headers": {"User-Agent": "aistudio-build"}},
+                )
                 history_txt = "\n".join(f"{t.role.upper()}: {t.content}" for t in req.history[-4:])
                 context = "\n".join(
                     f"[{i + 1}] {s.brand} {s.model} (₹{s.specs.ex_showroom_price_inr if s.specs else 'N/A'}, {s.specs.engine_cc if s.specs else ''}cc): {s.snippet}"
@@ -184,6 +193,8 @@ class AgentOrchestrator:
             applied_criteria=criteria,
             cache_hit=cache_hit,
             retrieval_backend=backend,
+            reranker_used=reranker_used,
+            semantic_embeddings_active=sem_active,
             tools_invoked=tools_invoked,
             suggested_followups=[
                 "Compare top 2 contenders side-by-side",
@@ -855,7 +866,7 @@ class AgentOrchestrator:
 
         for query, expected in GOLDEN_BENCHMARK_SUITE:
             t0 = time.perf_counter()
-            sources, _, _, _ = self.store.hybrid_search(query=query, top_k=5)
+            sources, _, _, _, _, _ = self.store.hybrid_search(query=query, top_k=5)
             elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
             total_ms += elapsed_ms
 

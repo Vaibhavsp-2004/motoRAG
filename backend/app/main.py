@@ -34,6 +34,8 @@ from .schemas import (
     OnRoadEstimateResponse,
     RecommendRequest,
     RecommendResponse,
+    SemanticIndexRequest,
+    SemanticIndexResponse,
     VariantResearchRequest,
     VariantResearchResponse,
 )
@@ -118,7 +120,26 @@ async def embeddings_status() -> Dict[str, Any]:
         "independent_vector_engine": independent_vector_engine.get_stats(),
         "pinecone": store.get_pinecone_status(),
         "bm25_chunks": len(store.chunks),
+        "features_indexed": len(store.features_map),
+        "semantic_embeddings_db": sqlite_repo.count_chunk_embeddings(),
+        "reranker": {
+            "primary": "pinecone:bge-reranker-v2-m3" if store.pinecone_active else "local-cross-encoder",
+            "fallback": "gemini:gemini-3.1-flash-lite" if settings.gemini_api_key else "local-cross-encoder",
+        },
     }
+
+
+@app.post("/api/embeddings/index-semantic", response_model=SemanticIndexResponse)
+async def index_semantic_embeddings_endpoint(
+    req: SemanticIndexRequest,
+    _admin: Dict[str, Any] = Depends(require_admin_user),
+) -> SemanticIndexResponse:
+    return await asyncio.to_thread(
+        store.index_semantic_embeddings,
+        req.batch_limit,
+        req.force_reembed,
+        req.sync_pinecone,
+    )
 
 
 @app.post("/api/embeddings/similarity")
@@ -142,12 +163,22 @@ async def embeddings_similarity(req: EmbeddingSimilarityRequest) -> Dict[str, An
                 return False
         return True
 
-    raw = independent_vector_engine.search_similar(
-        q_clean,
-        top_k=req.top_k * 3,
-        query_specs={"brand": req.brand, "body_type": req.body_type},
-        filter_fn=_flt,
-    )
+    search_mode = "independent-local-dense-1024d"
+    sem_q = store._embed_semantic_query_cached(q_clean)
+    raw = []
+    if sem_q is not None:
+        raw = independent_vector_engine.search_semantic(sem_q, top_k=req.top_k * 3, filter_fn=_flt)
+        if raw:
+            search_mode = f"semantic:{independent_vector_engine._semantic_model}"
+
+    if not raw:
+        raw = independent_vector_engine.search_similar(
+            q_clean,
+            top_k=req.top_k * 3,
+            query_specs={"brand": req.brand, "body_type": req.body_type},
+            filter_fn=_flt,
+        )
+
     seen = set()
     matches = []
     for m in raw:
@@ -170,6 +201,8 @@ async def embeddings_similarity(req: EmbeddingSimilarityRequest) -> Dict[str, An
         "query": q_clean,
         "dimension": len(q_vec),
         "independent_of_agents": True,
+        "search_mode": search_mode,
+        "semantic_embeddings_count": len(independent_vector_engine._semantic_vectors),
         "pairwise_similarities": pairwise,
         "matches": matches,
     }
@@ -309,12 +342,13 @@ async def chunk_detail(chunk_id: str) -> Dict[str, Any]:
 @app.post("/ask", response_model=AskResponse)
 async def ask(req: AskRequest) -> AskResponse:
     try:
-        sources, criteria, cache_hit, backend = store.hybrid_search(
+        sources, criteria, cache_hit, backend, reranker_used, sem_active = store.hybrid_search(
             query=req.question,
             brand=req.brand,
             motorcycle_id=req.motorcycle_id,
             body_type=req.body_type,
             top_k=req.top_k,
+            rerank=req.rerank,
         )
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
@@ -326,18 +360,21 @@ async def ask(req: AskRequest) -> AskResponse:
         applied_criteria=criteria,
         cache_hit=cache_hit,
         retrieval_backend=backend,
+        reranker_used=reranker_used,
+        semantic_embeddings_active=sem_active,
     )
 
 
 @app.post("/api/ask/stream")
 async def ask_stream(req: AskRequest) -> StreamingResponse:
     try:
-        sources, criteria, cache_hit, backend = store.hybrid_search(
+        sources, criteria, cache_hit, backend, reranker_used, sem_active = store.hybrid_search(
             query=req.question,
             brand=req.brand,
             motorcycle_id=req.motorcycle_id,
             body_type=req.body_type,
             top_k=req.top_k,
+            rerank=req.rerank,
         )
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
@@ -348,6 +385,8 @@ async def ask_stream(req: AskRequest) -> StreamingResponse:
             "applied_criteria": criteria,
             "cache_hit": cache_hit,
             "retrieval_backend": backend,
+            "reranker_used": reranker_used,
+            "semantic_embeddings_active": sem_active,
         })
         yield f"event: sources\ndata: {meta_payload}\n\n"
         async for chunk in store.stream_synthesis(req.question, sources):

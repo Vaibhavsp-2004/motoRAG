@@ -14,6 +14,7 @@ import {
   researchMotorcycleVariants,
   runRagBenchmarks,
   triggerAgentDiscovery,
+  triggerSemanticIndexing,
   type BenchmarkRunResponse,
   type EmbeddingSimilarityResponse,
   type EmbeddingsStatusResponse,
@@ -85,6 +86,8 @@ export const IntelligencePage = () => {
   const [savedSnapshots, setSavedSnapshots] = useState<StoredBenchmarkSnapshot[]>([]);
   const [showFastApiGuide, setShowFastApiGuide] = useState(true);
   const [vecStatus, setVecStatus] = useState<EmbeddingsStatusResponse | null>(null);
+  const [indexingSemantic, setIndexingSemantic] = useState(false);
+  const [semanticFeedback, setSemanticFeedback] = useState('');
   const [simQuery, setSimQuery] = useState('faired motorcycles for track riding');
   const [simResults, setSimResults] = useState<EmbeddingSimilarityResponse | null>(null);
   const [simLoading, setSimLoading] = useState(false);
@@ -188,6 +191,27 @@ export const IntelligencePage = () => {
       setVariantFeedback(err?.message || 'Batch variant research failed.');
     } finally {
       setBatchVariantLoading(false);
+    }
+  };
+
+  const handleBuildSemanticEmbeddings = async () => {
+    if (!isAdmin || indexingSemantic) return;
+    setIndexingSemantic(true);
+    setSemanticFeedback('');
+    try {
+      const token = await getIdToken(true);
+      if (!token) throw new Error('Please sign in again to obtain a fresh admin token.');
+      const res = await triggerSemanticIndexing(token, {
+        batch_limit: 500,
+        force_reembed: false,
+        sync_pinecone: true,
+      });
+      setSemanticFeedback(res.message);
+      await loadVectorStatus();
+    } catch (err: any) {
+      setSemanticFeedback(err?.message || 'Semantic embedding indexing failed.');
+    } finally {
+      setIndexingSemantic(false);
     }
   };
 
@@ -881,17 +905,38 @@ export const IntelligencePage = () => {
                 Runs independently of LLM agents with zero external API quota limits, powering compulsory Pinecone + BM25 + dense RRF retrieval.
               </p>
             </div>
-            <button
-              type="button"
-              onClick={loadVectorStatus}
-              className="px-3.5 py-2 rounded-lg text-xs font-semibold bg-[#161922] hover:bg-[#1E222E] border border-[#2A2F3E] text-[#F3D97D] transition-colors shrink-0"
-            >
-              Refresh Index Stats
-            </button>
+            <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+              {isAdmin && (
+                <button
+                  type="button"
+                  onClick={handleBuildSemanticEmbeddings}
+                  disabled={indexingSemantic}
+                  className="gold-cta px-3.5 py-2 rounded-lg text-xs font-bold uppercase tracking-wider flex items-center gap-1.5 disabled:opacity-60"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${indexingSemantic ? 'animate-spin' : ''}`} />
+                  <span>
+                    {indexingSemantic ? 'Indexing 500 Chunks...' : 'Build Semantic Embeddings'}
+                  </span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={loadVectorStatus}
+                className="px-3.5 py-2 rounded-lg text-xs font-semibold bg-[#161922] hover:bg-[#1E222E] border border-[#2A2F3E] text-[#F3D97D] transition-colors shrink-0"
+              >
+                Refresh Index Stats
+              </button>
+            </div>
           </div>
 
+          {semanticFeedback && (
+            <div className="mb-5 px-4 py-2.5 rounded-xl bg-[#D4AF37]/10 border border-[#D4AF37]/30 text-xs text-[#FFF3C4]">
+              {semanticFeedback}
+            </div>
+          )}
+
           {vecStatus && (
-            <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
+            <div className="grid grid-cols-2 lg:grid-cols-3 gap-4 mb-6">
               <div className="bg-[#161923] border border-[#252A38] rounded-xl p-4">
                 <div className="text-[11px] text-[#9CA3AF]">Pinecone Index</div>
                 <div className="text-sm font-bold text-[#F3D97D] font-mono mt-1">
@@ -905,15 +950,27 @@ export const IntelligencePage = () => {
                 </div>
               </div>
               <div className="bg-[#161923] border border-[#252A38] rounded-xl p-4">
-                <div className="text-[11px] text-[#9CA3AF]">Dense Vector Dim</div>
-                <div className="text-2xl font-extrabold text-white font-mono tabular-nums mt-0.5">
-                  {vecStatus.independent_vector_engine.dimension}d
+                <div className="text-[11px] text-[#9CA3AF]">Semantic Embeddings ({vecStatus.independent_vector_engine.semantic_model || 'gemini-embedding-2'})</div>
+                <div className="text-xl font-extrabold text-[#F3D97D] font-mono tabular-nums mt-0.5">
+                  {(vecStatus.independent_vector_engine.semantic_embeddings_count ?? vecStatus.semantic_embeddings_db ?? 0).toLocaleString('en-IN')} / {vecStatus.independent_vector_engine.indexed_chunks.toLocaleString('en-IN')}
                 </div>
               </div>
               <div className="bg-[#161923] border border-[#252A38] rounded-xl p-4">
-                <div className="text-[11px] text-[#9CA3AF]">Independent Corpus</div>
+                <div className="text-[11px] text-[#9CA3AF]">Structured Features Indexed</div>
                 <div className="text-2xl font-extrabold text-emerald-400 font-mono tabular-nums mt-0.5">
-                  {vecStatus.independent_vector_engine.indexed_chunks.toLocaleString('en-IN')}
+                  {(vecStatus.features_indexed ?? 0).toLocaleString('en-IN')} models
+                </div>
+              </div>
+              <div className="bg-[#161923] border border-[#252A38] rounded-xl p-4">
+                <div className="text-[11px] text-[#9CA3AF]">Cross-Encoder Reranker</div>
+                <div className="text-xs font-bold text-white font-mono mt-1.5 truncate">
+                  {vecStatus.reranker?.primary || 'pinecone:bge-reranker-v2-m3'}
+                </div>
+              </div>
+              <div className="bg-[#161923] border border-[#252A38] rounded-xl p-4">
+                <div className="text-[11px] text-[#9CA3AF]">Dense Vector Dim</div>
+                <div className="text-2xl font-extrabold text-white font-mono tabular-nums mt-0.5">
+                  {vecStatus.independent_vector_engine.dimension}d
                 </div>
               </div>
             </div>
@@ -940,7 +997,8 @@ export const IntelligencePage = () => {
           {simResults && (
             <div className="space-y-2.5">
               <div className="text-[11px] font-mono text-[#9CA3AF]">
-                Dim: <span className="text-[#F3D97D]">{simResults.dimension}</span> · Agent-Independent: <span className="text-emerald-400">true</span>
+                Dim: <span className="text-[#F3D97D]">{simResults.dimension}</span> · Mode:{' '}
+                <span className="text-emerald-400">{simResults.search_mode || 'independent-local-dense-1024d'}</span>
               </div>
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                 {simResults.matches.map((m, idx) => (

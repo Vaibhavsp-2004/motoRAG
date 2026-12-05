@@ -130,6 +130,7 @@ class AskRequest(BaseModel):
     motorcycle_id: Optional[str] = None
     body_type: Optional[str] = None
     top_k: int = Field(default=6, ge=1, le=15)
+    rerank: bool = True
 
 
 class AskResponse(BaseModel):
@@ -138,6 +139,8 @@ class AskResponse(BaseModel):
     applied_criteria: List[str] = Field(default_factory=list)
     cache_hit: bool = False
     retrieval_backend: str = "hybrid-rrf"
+    reranker_used: Optional[str] = None
+    semantic_embeddings_active: bool = False
 
 
 class ConversationTurn(BaseModel):
@@ -150,11 +153,30 @@ class RecommendRequest(BaseModel):
     history: List[ConversationTurn] = Field(default_factory=list, max_length=12)
     active_motorcycle_ids: List[str] = Field(default_factory=list, max_length=12)
     top_k: int = Field(default=6, ge=1, le=12)
+    rerank: bool = True
 
 
 class RecommendResponse(AskResponse):
     tools_invoked: List[str] = Field(default_factory=list)
     suggested_followups: List[str] = Field(default_factory=list)
+
+
+class SemanticIndexRequest(BaseModel):
+    batch_limit: int = Field(default=500, ge=10, le=5000)
+    force_reembed: bool = False
+    sync_pinecone: bool = True
+
+
+class SemanticIndexResponse(BaseModel):
+    status: str
+    model: str
+    dimension: int
+    newly_embedded: int
+    total_semantic_embeddings: int
+    total_chunks: int
+    pinecone_synced: int = 0
+    features_indexed: int = 0
+    message: str
 
 
 class LaunchDiscoveryItem(BaseModel):

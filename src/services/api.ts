@@ -72,6 +72,7 @@ export interface AskRequest {
   motorcycle_id?: string;
   body_type?: string;
   top_k?: number;
+  rerank?: boolean;
 }
 
 export interface AskResponse {
@@ -80,6 +81,8 @@ export interface AskResponse {
   applied_criteria?: string[];
   cache_hit?: boolean;
   retrieval_backend?: string;
+  reranker_used?: string | null;
+  semantic_embeddings_active?: boolean;
   tools_invoked?: string[];
   suggested_followups?: string[];
 }
@@ -1935,7 +1938,13 @@ export const getChunkDetails = async (chunkId: string): Promise<Source | null> =
 export interface StreamAskCallbacks {
   onSources: (
     sources: Source[],
-    meta?: { applied_criteria?: string[]; cache_hit?: boolean; retrieval_backend?: string }
+    meta?: {
+      applied_criteria?: string[];
+      cache_hit?: boolean;
+      retrieval_backend?: string;
+      reranker_used?: string | null;
+      semantic_embeddings_active?: boolean;
+    }
   ) => void;
   onDelta: (textChunk: string) => void;
   onDone: () => void;
@@ -1984,6 +1993,8 @@ export const askQuestionStream = async (
                 applied_criteria: parsed.applied_criteria,
                 cache_hit: parsed.cache_hit,
                 retrieval_backend: parsed.retrieval_backend,
+                reranker_used: parsed.reranker_used,
+                semantic_embeddings_active: parsed.semantic_embeddings_active,
               });
             } else if (currentEvent === 'delta' && typeof parsed.text === 'string') {
               callbacks.onDelta(parsed.text);
@@ -2252,6 +2263,10 @@ export interface EmbeddingsStatusResponse {
     index_memory_mb?: number;
     mode: string;
     independent_of_agents: boolean;
+    semantic_embeddings_count?: number;
+    semantic_coverage_pct?: number;
+    semantic_model?: string;
+    semantic_ready?: boolean;
   };
   pinecone: {
     compulsory: boolean;
@@ -2262,8 +2277,27 @@ export interface EmbeddingsStatusResponse {
     dimension?: number;
     total_record_count?: number;
     synced?: boolean;
+    semantic_synced?: boolean;
   };
   bm25_chunks: number;
+  features_indexed?: number;
+  semantic_embeddings_db?: number;
+  reranker?: {
+    primary: string;
+    fallback: string;
+  };
+}
+
+export interface SemanticIndexResponse {
+  status: string;
+  model: string;
+  dimension: number;
+  newly_embedded: number;
+  total_semantic_embeddings: number;
+  total_chunks: number;
+  pinecone_synced: number;
+  features_indexed: number;
+  message: string;
 }
 
 export interface EmbeddingSimilarityMatch {
@@ -2283,6 +2317,8 @@ export interface EmbeddingSimilarityResponse {
   dimension: number;
   l2_norm?: number;
   independent_of_agents: boolean;
+  search_mode?: string;
+  semantic_embeddings_count?: number;
   pairwise_similarities?: Array<{ text: string; similarity: number }>;
   matches: EmbeddingSimilarityMatch[];
 }
@@ -2290,6 +2326,25 @@ export interface EmbeddingSimilarityResponse {
 export const getEmbeddingsStatus = async (): Promise<EmbeddingsStatusResponse> => {
   const resp = await fetch(`${API_BASE}/api/embeddings/status`);
   if (!resp.ok) throw new Error('Failed to load embeddings status');
+  return resp.json();
+};
+
+export const triggerSemanticIndexing = async (
+  idToken: string,
+  payload: { batch_limit?: number; force_reembed?: boolean; sync_pinecone?: boolean } = {}
+): Promise<SemanticIndexResponse> => {
+  const resp = await fetch(`${API_BASE}/api/embeddings/index-semantic`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) {
+    const errData = await resp.json().catch(() => ({}));
+    throw new Error(errData.detail || errData.error || `Semantic indexing failed (${resp.status})`);
+  }
   return resp.json();
 };
 
