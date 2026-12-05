@@ -823,6 +823,12 @@ export const IntelligencePage = () => {
                 </div>
               </div>
 
+              {benchmarkResult.cache_hit_rate === 0 && (
+                <div className="px-4 py-2.5 rounded-xl bg-[#161923] border border-[#252A38] text-xs text-[#9CA3AF]">
+                  First benchmark run evaluates <span className="text-white font-semibold">{benchmarkResult.total_queries} distinct queries</span> against a cold cache (0.0% hits). Click <span className="text-[#F3D97D] font-semibold">Run Benchmark Suite</span> again to measure warm cache hits and near-instant latency.
+                </div>
+              )}
+
               <div className="overflow-x-auto">
                 <table className="w-full text-left border-collapse text-xs">
                   <thead>
@@ -906,7 +912,7 @@ export const IntelligencePage = () => {
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-              {isAdmin && (
+              {isAdmin ? (
                 <button
                   type="button"
                   onClick={handleBuildSemanticEmbeddings}
@@ -917,6 +923,25 @@ export const IntelligencePage = () => {
                   <span>
                     {indexingSemantic ? 'Indexing 500 Chunks...' : 'Build Semantic Embeddings'}
                   </span>
+                </button>
+              ) : !user ? (
+                <button
+                  type="button"
+                  onClick={signInWithGoogle}
+                  className="gold-cta px-3.5 py-2 rounded-lg text-xs font-bold uppercase tracking-wider flex items-center gap-1.5"
+                >
+                  <Database className="w-3.5 h-3.5" />
+                  <span>Sign In as Admin to Build Embeddings</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled
+                  title="Admin Google account required to build semantic embeddings"
+                  className="px-3.5 py-2 rounded-lg text-xs font-semibold bg-[#161922] border border-[#2A2F3E] text-[#6B7280] cursor-not-allowed flex items-center gap-1.5"
+                >
+                  <Database className="w-3.5 h-3.5" />
+                  <span>Admin Only: Build Semantic Embeddings</span>
                 </button>
               )}
               <button

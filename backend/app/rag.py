@@ -195,6 +195,7 @@ class HybridMotoStore:
         self._schema_field_types: Dict[str, str] = {}
         self._metric_checked = False
         self._pinecone_semantic_synced = False
+        self._pinecone_features_synced = False
         self._last_known_record_count = 0
         self._sync_in_progress = False
         self._last_error: Optional[str] = None
@@ -510,6 +511,7 @@ class HybridMotoStore:
         if cached_sem:
             independent_vector_engine.load_semantic_vectors(cached_sem)
         self._pinecone_semantic_synced = bool(sqlite_repo.get_metadata("pinecone_semantic_model"))
+        self._pinecone_features_synced = bool(sqlite_repo.get_metadata("pinecone_features_synced"))
         self._rebuild_bm25_and_catalog()
 
     def _specs_dict_for(self, brand: Optional[str], model: Optional[str]) -> Dict[str, Any]:
@@ -970,6 +972,9 @@ class HybridMotoStore:
                     if sem_count >= int(max(1, total_chunks) * 0.9):
                         self._pinecone_semantic_synced = True
                         sqlite_repo.set_metadata("pinecone_semantic_model", independent_vector_engine._semantic_model)
+                    if pc_synced >= int(max(1, total_chunks) * 0.9):
+                        self._pinecone_features_synced = True
+                        sqlite_repo.set_metadata("pinecone_features_synced", "1")
                     self.refresh_pinecone_count()
                 except Exception as exc:
                     self._last_error = str(exc)
@@ -1028,6 +1033,9 @@ class HybridMotoStore:
             if prefer_sem and upserted > 0:
                 self._pinecone_semantic_synced = True
                 sqlite_repo.set_metadata("pinecone_semantic_model", independent_vector_engine._semantic_model)
+            if upserted >= int(max(1, len(self.chunks)) * 0.9):
+                self._pinecone_features_synced = True
+                sqlite_repo.set_metadata("pinecone_features_synced", "1")
 
             self.refresh_pinecone_count()
             return upserted
@@ -1254,6 +1262,9 @@ class HybridMotoStore:
             "commuter" in explicit_bt
             or bool(re.search(r"\b(commuter|mileage|kmpl|fuel\s*economy|fuel\s*efficient|daily\s*commute|office|splendor|shine|platina)\b", q_low))
         )
+        wants_geared_bike = not is_scooter and bool(
+            re.search(r"\b(motorcycle|motorcycles|bike|bikes|geared)\b", q_low)
+        )
 
         if fairing == "faired":
             criteria.append("Faired Bodywork")
@@ -1393,6 +1404,7 @@ class HybridMotoStore:
             "min_price": min_price,
             "fairing": fairing,
             "is_scooter": is_scooter,
+            "wants_geared_bike": wants_geared_bike,
             "is_retro": is_retro,
             "is_naked": is_naked,
             "is_track": is_track,
@@ -1468,6 +1480,8 @@ class HybridMotoStore:
 
         if props["is_scooter"] and "scooter" not in btype:
             return False
+        if props.get("wants_geared_bike") and "scooter" in btype:
+            return False
 
         price = specs.ex_showroom_price_inr if specs else None
         if props["budget_limit"] and price and price > props["budget_limit"] * 1.1:
@@ -1487,7 +1501,141 @@ class HybridMotoStore:
         if props.get("max_bhp") and bhp and bhp > props["max_bhp"] * 1.12:
             return False
 
+        seat = specs.seat_height_mm if specs else None
+        if props.get("max_seat") and seat and seat > props["max_seat"] + 5.0:
+            return False
+
         return True
+
+    def _compute_candidate_alignment(
+        self,
+        src: Source,
+        props: Dict[str, Any],
+        doc_low: str,
+    ) -> float:
+        """Deterministic structured spec, feature, and riding-intent alignment score in ~[-0.8, +0.9]."""
+        sp = src.specs
+        ft = self.get_features_for(src.brand, src.model)
+        b_low = (src.brand or "").lower()
+        m_low = (src.model or "").lower()
+        model_str = f"{b_low} {m_low}".strip()
+        btype = ((sp.body_type if sp else None) or ft.get("body_type_norm") or "").lower()
+        align = 0.0
+
+        # Numeric constraints
+        budget = props.get("budget_limit")
+        min_price = props.get("min_price")
+        if budget and sp and sp.ex_showroom_price_inr:
+            align += 0.25 if sp.ex_showroom_price_inr <= budget else -0.45
+        if min_price and sp and sp.ex_showroom_price_inr:
+            align += 0.15 if sp.ex_showroom_price_inr >= min_price else -0.35
+
+        if props.get("max_seat") and sp and sp.seat_height_mm:
+            if sp.seat_height_mm <= props["max_seat"]:
+                clearance = min(1.0, max(0.0, (props["max_seat"] - sp.seat_height_mm) / 40.0))
+                align += 0.14 + (0.24 * clearance)
+            else:
+                align -= 0.40
+        if props.get("max_weight") and sp and sp.kerb_weight_kg:
+            if sp.kerb_weight_kg <= props["max_weight"]:
+                light_margin = min(1.0, max(0.0, (props["max_weight"] - sp.kerb_weight_kg) / 35.0))
+                align += 0.12 + (0.16 * light_margin)
+            else:
+                align -= 0.35
+        if props.get("min_mileage") and sp and sp.mileage_kmpl:
+            align += 0.22 if sp.mileage_kmpl >= props["min_mileage"] else -0.25
+        if props.get("min_bhp") and sp and sp.power_bhp:
+            align += 0.28 if sp.power_bhp >= props["min_bhp"] else -0.40
+        if props.get("max_bhp") and sp and sp.power_bhp:
+            align += 0.18 if sp.power_bhp <= props["max_bhp"] else -0.30
+        if props.get("min_cc") and sp and sp.engine_cc:
+            align += 0.22 if sp.engine_cc >= props["min_cc"] else -0.30
+        if props.get("max_cc") and sp and sp.engine_cc:
+            align += 0.22 if sp.engine_cc <= props["max_cc"] else -0.30
+
+        # Structured hardware features
+        if props.get("wants_dual_abs"):
+            align += 0.22 if (ft.get("abs_dual") or (sp and sp.abs_channels and "dual" in sp.abs_channels.lower())) else -0.35
+        if props.get("wants_quickshifter"):
+            align += 0.24 if (ft.get("has_quickshifter") or "quickshifter" in doc_low) else -0.25
+        if props.get("wants_cruise"):
+            align += 0.24 if (ft.get("has_cruise_control") or "cruise" in doc_low) else -0.25
+        if props.get("wants_tft"):
+            align += 0.18 if (ft.get("has_tft") or ft.get("has_bluetooth")) else -0.15
+        if props.get("wants_tcs"):
+            align += 0.22 if (ft.get("has_traction_control") or "traction control" in doc_low or "tcs" in doc_low) else -0.20
+        if props.get("wants_usd"):
+            align += 0.18 if ft.get("has_usd_forks") else -0.15
+        if props.get("wants_slipper_clutch"):
+            align += 0.18 if ft.get("has_slipper_clutch") else -0.15
+
+        # Body class & riding intent alignment
+        is_known_naked = bool(self.KNOWN_NAKED_RE.search(model_str))
+        is_known_faired = bool(self.KNOWN_FAIRED_RE.search(model_str))
+        is_sport_class = (any(x in btype for x in ("sport", "superbike")) or is_known_faired) and not is_known_naked
+
+        if props.get("fairing") == "faired":
+            align += 0.26 if is_sport_class else -0.50
+        elif props.get("fairing") == "naked":
+            align += 0.24 if (any(x in btype for x in ("naked", "street")) or is_known_naked) else -0.35
+
+        if props.get("is_track"):
+            if is_sport_class:
+                align += 0.22
+                if props.get("is_track_learning"):
+                    if any(k in model_str for k in ("r15", "rc 390", "rc 200", "rs 457", "rr 310", "ninja 300", "g 310 rr")):
+                        align += 0.34
+                    elif sp and sp.engine_cc and sp.engine_cc > 800:
+                        align -= 0.42
+                elif props.get("min_bhp") and props["min_bhp"] >= 140 and sp and sp.power_bhp and sp.power_bhp >= 150:
+                    align += 0.25
+            else:
+                align -= 0.45
+
+        if props.get("is_naked") and props.get("fairing") != "faired":
+            if any(x in btype for x in ("naked", "street")) or is_known_naked:
+                align += 0.24
+                if any(k in model_str for k in ("duke", "mt-15", "speed 400", "pulsar ns", "apache rtr", "z900", "street triple", "guerrilla", "trident")):
+                    align += 0.14
+            else:
+                align -= 0.25
+
+        if props.get("is_scooter"):
+            align += 0.30 if "scooter" in btype else -0.50
+        elif props.get("wants_geared_bike") and "scooter" in btype:
+            align -= 0.55
+
+        if props.get("max_seat") and not props.get("is_track"):
+            if any(x in btype for x in ("cruiser", "retro", "modern retro", "naked", "street")):
+                align += 0.14
+            elif is_sport_class:
+                align -= 0.16
+
+        if props.get("is_retro"):
+            align += 0.25 if any(x in btype for x in ("cruiser", "retro", "cafe")) else -0.35
+        if props.get("is_adv"):
+            if any(x in btype for x in ("adventure", "tourer")):
+                align += 0.24
+                if props.get("pillion_comfort") and sp and sp.ex_showroom_price_inr and sp.ex_showroom_price_inr <= 750000:
+                    align += 0.12
+            else:
+                align -= 0.20
+        if props.get("is_commuter"):
+            if "commuter" in btype:
+                align += 0.24
+                if sp and sp.ex_showroom_price_inr and sp.ex_showroom_price_inr >= 63000:
+                    align += 0.08
+                if sp and sp.mileage_kmpl and sp.mileage_kmpl >= 58 and (not sp.engine_cc or sp.engine_cc <= 130):
+                    align += 0.14
+            elif "naked" in btype:
+                align += 0.06
+            else:
+                align -= 0.28
+
+        if sp and sp.engine_cc and sp.engine_cc < 25 and props.get("wants_geared_bike"):
+            align -= 0.35
+
+        return max(-0.90, min(1.0, align))
 
     def rerank_candidates(
         self,
@@ -1496,7 +1644,7 @@ class HybridMotoStore:
         top_k: int,
         props: Dict[str, Any],
     ) -> Tuple[List[Source], str]:
-        """Second-stage Cross-Encoder Reranking: Pinecone bge-reranker-v2-m3 -> Gemini Flash Lite -> Local Cross-Encoder."""
+        """Second-stage Cross-Encoder Reranking fused with min-max RRF & structured alignment."""
         if len(candidates) <= 1:
             return [c[0] for c in candidates[:top_k]], "passthrough"
 
@@ -1509,51 +1657,63 @@ class HybridMotoStore:
                 "model": src.model,
                 "variant": src.variant,
                 "body_type": sp_dict.get("body_type") or "",
-                "text": src.snippet[:650],
+                "text": src.snippet[:380],
             }
             doc_texts.append(build_enriched_text(rec_stub, sp_dict, ft_dict))
 
-        # Tier 1: Pinecone Hosted Cross-Encoder (bge-reranker-v2-m3)
+        min_rrf = min((r for _, r in candidates), default=0.0)
+        max_rrf = max((r for _, r in candidates), default=1.0)
+        rrf_span = (max_rrf - min_rrf) if (max_rrf - min_rrf) > 1e-9 else 1.0
+        rrf_norms = [((r - min_rrf) / rrf_span) for _, r in candidates]
+        alignments = [
+            self._compute_candidate_alignment(src, props, doc_texts[idx].lower())
+            for idx, (src, _) in enumerate(candidates)
+        ]
+
+        # Tier 1: Pinecone Hosted Cross-Encoder (bge-reranker-v2-m3) fused with RRF + alignment
         if self.pinecone_active:
             try:
                 self._init_pinecone()
-                docs_payload = [{"id": str(i), "text": txt} for i, txt in enumerate(doc_texts)]
+                docs_payload = [{"id": str(i), "text": txt[:520]} for i, txt in enumerate(doc_texts)]
                 rerank_res = self._pinecone_client.inference.rerank(
                     model="bge-reranker-v2-m3",
                     query=query,
                     documents=docs_payload,
-                    top_n=min(top_k, len(candidates)),
+                    top_n=len(candidates),
                     return_documents=False,
                     parameters={"truncate": "END"},
                 )
                 rows = getattr(rerank_res, "data", None) or (rerank_res.get("data") if isinstance(rerank_res, dict) else [])
-                ordered: List[Source] = []
-                seen_idx = set()
-                for row in rows:
+                ce_scores: Dict[int, float] = {}
+                for rank_pos, row in enumerate(rows):
                     r_idx = row.get("index") if isinstance(row, dict) else getattr(row, "index", None)
-                    if isinstance(r_idx, int) and 0 <= r_idx < len(candidates) and r_idx not in seen_idx:
-                        seen_idx.add(r_idx)
-                        ordered.append(candidates[r_idx][0])
-                if ordered:
+                    raw_score = row.get("score") if isinstance(row, dict) else getattr(row, "score", None)
+                    if isinstance(r_idx, int) and 0 <= r_idx < len(candidates):
+                        if isinstance(raw_score, (int, float)):
+                            ce_scores[r_idx] = max(0.0, min(1.0, float(raw_score)))
+                        else:
+                            ce_scores[r_idx] = 1.0 - (rank_pos / max(1, len(candidates)))
+                if ce_scores:
+                    fused: List[Tuple[float, Source]] = []
                     for i, (src, _) in enumerate(candidates):
-                        if len(ordered) >= top_k:
-                            break
-                        if i not in seen_idx:
-                            ordered.append(src)
-                    return ordered[:top_k], "pinecone:bge-reranker-v2-m3"
+                        ce_val = ce_scores.get(i, 0.0)
+                        final_score = (0.56 * rrf_norms[i]) + (0.16 * ce_val) + (0.28 * alignments[i])
+                        fused.append((final_score, src))
+                    fused.sort(key=lambda x: x[0], reverse=True)
+                    return [s for _, s in fused[:top_k]], "pinecone:bge-reranker-v2-m3"
             except Exception:
                 pass
 
-        # Tier 2: Gemini 3.1 Flash Lite Pairwise Listwise Reranker
+        # Tier 2: Gemini 3.1 Flash Lite Listwise Reranker fused with RRF + alignment
         if settings.gemini_api_key:
             try:
                 client = genai.Client(
                     api_key=settings.gemini_api_key.strip(),
                     http_options={"headers": {"User-Agent": "aistudio-build"}},
                 )
-                numbered = "\n".join(f"[{i}] {txt[:420]}" for i, txt in enumerate(doc_texts[:16]))
+                numbered = "\n".join(f"[{i}] {txt[:340]}" for i, txt in enumerate(doc_texts[:12]))
                 prompt = (
-                    f"Rank the top {min(top_k, len(doc_texts[:16]))} motorcycles that BEST satisfy the rider query: \"{query}\".\n"
+                    f"Rank the top {len(doc_texts[:12])} motorcycles that BEST satisfy the rider query: \"{query}\".\n"
                     "Consider exact body style, budget, engine displacement, required hardware features (ABS, quickshifter, cruise control, TFT, traction control), and road test fit.\n"
                     f"Candidates:\n{numbered}\n\n"
                     'Return strictly JSON: {"ranked_indices": [0, 1, ...]}'
@@ -1569,63 +1729,38 @@ class HybridMotoStore:
                 parsed = json.loads((res.text or "{}").strip())
                 indices = parsed.get("ranked_indices") if isinstance(parsed, dict) else None
                 if isinstance(indices, list) and indices:
-                    ordered = []
-                    seen_idx = set()
-                    for r_idx in indices:
-                        if isinstance(r_idx, int) and 0 <= r_idx < len(candidates) and r_idx not in seen_idx:
-                            seen_idx.add(r_idx)
-                            ordered.append(candidates[r_idx][0])
-                    if ordered:
+                    ce_scores = {}
+                    for rank_pos, r_idx in enumerate(indices):
+                        if isinstance(r_idx, int) and 0 <= r_idx < len(candidates) and r_idx not in ce_scores:
+                            ce_scores[r_idx] = 1.0 - (rank_pos / max(1, len(indices)))
+                    if ce_scores:
+                        fused = []
                         for i, (src, _) in enumerate(candidates):
-                            if len(ordered) >= top_k:
-                                break
-                            if i not in seen_idx:
-                                ordered.append(src)
-                        return ordered[:top_k], "gemini:gemini-3.1-flash-lite"
+                            ce_val = ce_scores.get(i, 0.0)
+                            final_score = (0.56 * rrf_norms[i]) + (0.16 * ce_val) + (0.28 * alignments[i])
+                            fused.append((final_score, src))
+                        fused.sort(key=lambda x: x[0], reverse=True)
+                        return [s for _, s in fused[:top_k]], "gemini:gemini-3.1-flash-lite"
             except Exception:
                 pass
 
-        # Tier 3: Deterministic Local Cross-Encoder Interaction Scorer
+        # Tier 3: Deterministic Local Cross-Encoder Interaction Scorer fused with RRF + alignment
         q_norm = _normalize_query(query)
         q_toks = _tokenize_query(q_norm) or _tokenize(q_norm)
         q_bigrams = {f"{q_toks[i]}_{q_toks[i + 1]}" for i in range(len(q_toks) - 1)}
-        max_rrf = max((r for _, r in candidates), default=1.0) or 1.0
 
         rescored: List[Tuple[float, Source]] = []
-        for idx, (src, rrf_val) in enumerate(candidates):
+        for idx, (src, _rrf_val) in enumerate(candidates):
             doc_low = doc_texts[idx].lower()
             d_toks = _tokenize(doc_low)
             d_set = set(d_toks)
             d_bigrams = {f"{d_toks[i]}_{d_toks[i + 1]}" for i in range(len(d_toks) - 1)}
 
-            cov = (sum(1 for t in q_toks if t in d_set) / max(1, len(q_toks)))
+            cov = sum(1 for t in q_toks if t in d_set) / max(1, len(q_toks))
             bi_cov = (sum(1 for b in q_bigrams if b in d_bigrams) / max(1, len(q_bigrams))) if q_bigrams else 0.0
+            local_ce = (0.60 * cov) + (0.40 * bi_cov)
 
-            sp = src.specs
-            ft = self.get_features_for(src.brand, src.model)
-            align = 0.0
-            if props.get("budget_limit") and sp and sp.ex_showroom_price_inr:
-                align += 0.25 if sp.ex_showroom_price_inr <= props["budget_limit"] else -0.3
-            if props.get("wants_dual_abs"):
-                align += 0.22 if ft.get("abs_dual") else -0.35
-            if props.get("wants_quickshifter"):
-                align += 0.25 if ft.get("has_quickshifter") else -0.25
-            if props.get("wants_cruise"):
-                align += 0.25 if ft.get("has_cruise_control") else -0.25
-            if props.get("wants_tft"):
-                align += 0.20 if (ft.get("has_tft") or ft.get("has_bluetooth")) else -0.15
-            if props.get("wants_tcs"):
-                align += 0.22 if ft.get("has_traction_control") else -0.20
-            if props.get("wants_usd"):
-                align += 0.18 if ft.get("has_usd_forks") else -0.15
-            if props.get("wants_slipper_clutch"):
-                align += 0.18 if ft.get("has_slipper_clutch") else -0.15
-            if props.get("max_seat") and sp and sp.seat_height_mm:
-                align += 0.20 if sp.seat_height_mm <= props["max_seat"] else -0.25
-            if props.get("max_weight") and sp and sp.kerb_weight_kg:
-                align += 0.20 if sp.kerb_weight_kg <= props["max_weight"] else -0.25
-
-            cross_score = (0.45 * (rrf_val / max_rrf)) + (0.30 * cov) + (0.25 * bi_cov) + align
+            cross_score = (0.56 * rrf_norms[idx]) + (0.16 * local_ce) + (0.28 * alignments[idx])
             rescored.append((cross_score, src))
 
         rescored.sort(key=lambda x: x[0], reverse=True)
@@ -1713,8 +1848,10 @@ class HybridMotoStore:
                 elif specs and specs.abs_channels:
                     score -= 90.0
 
-            if props["is_scooter"] and "scooter" in btype:
-                score += 65.0
+            if props["is_scooter"]:
+                score += 65.0 if "scooter" in btype else -90.0
+            elif props.get("wants_geared_bike") and "scooter" in btype:
+                score -= 120.0
 
             if props["fairing"] == "faired":
                 if (any(x in btype for x in ("sport", "superbike")) or is_known_faired) and not is_known_naked:
@@ -1764,14 +1901,36 @@ class HybridMotoStore:
             elif props["cylinders"] == "triple":
                 score += 85.0 if is_triple else -35.0
 
-            if props["is_commuter"] and not any(x in btype for x in ("commuter", "naked")):
-                score -= 50.0
+            if props["is_commuter"]:
+                if "commuter" in btype:
+                    score += 55.0
+                    if price and price >= 63000:
+                        score += 18.0
+                    elif price and price < 63000:
+                        score -= 15.0
+                    if specs and specs.mileage_kmpl and specs.mileage_kmpl >= 58 and (not specs.engine_cc or specs.engine_cc <= 130):
+                        score += 24.0
+                elif "naked" not in btype:
+                    score -= 60.0
+            if props.get("wants_geared_bike") and specs and specs.engine_cc and specs.engine_cc < 25 and "electric" not in q_low and "ev" not in q_low:
+                score -= 65.0
             if props["is_retro"] and not any(x in btype for x in ("cruiser", "retro", "cafe")):
                 score -= 80.0
             if props["max_seat"] and specs and specs.seat_height_mm:
-                score += 25.0 if specs.seat_height_mm <= props["max_seat"] else -45.0
+                if specs.seat_height_mm <= props["max_seat"]:
+                    score += 24.0 + min(26.0, max(0.0, (props["max_seat"] - specs.seat_height_mm) * 0.7))
+                    if not props["is_track"]:
+                        if any(x in btype for x in ("cruiser", "retro", "modern retro", "naked", "street")):
+                            score += 18.0
+                        elif any(x in btype for x in ("sport", "superbike")) or is_known_faired:
+                            score -= 22.0
+                else:
+                    score -= 50.0
             if props["max_weight"] and specs and specs.kerb_weight_kg:
-                score += 24.0 if specs.kerb_weight_kg <= props["max_weight"] else -40.0
+                if specs.kerb_weight_kg <= props["max_weight"]:
+                    score += 22.0 + min(18.0, max(0.0, (props["max_weight"] - specs.kerb_weight_kg) * 0.6))
+                else:
+                    score -= 45.0
             if props["min_mileage"] and specs and specs.mileage_kmpl:
                 score += 24.0 if specs.mileage_kmpl >= props["min_mileage"] else -25.0
 
@@ -1842,27 +2001,29 @@ class HybridMotoStore:
             pc_filter["brand"] = {"$eq": brand}
         if budget_limit:
             pc_filter["price"] = {"$lte": budget_limit}
-        if props.get("min_cc"):
-            pc_filter["engine_cc"] = {"$gte": props["min_cc"] * 0.9}
-        if props.get("max_cc"):
-            pc_filter.setdefault("engine_cc", {})["$lte"] = props["max_cc"] * 1.08
-        if props.get("max_seat"):
-            pc_filter["seat_height_mm"] = {"$lte": props["max_seat"]}
-        if props.get("max_weight"):
-            pc_filter["kerb_weight_kg"] = {"$lte": props["max_weight"]}
         if props["wants_dual_abs"]:
             pc_filter["abs_dual"] = {"$eq": True}
-        if props["wants_quickshifter"]:
-            pc_filter["has_quickshifter"] = {"$eq": True}
-        if props["wants_cruise"]:
-            pc_filter["has_cruise_control"] = {"$eq": True}
-        if props["wants_tcs"]:
-            pc_filter["has_traction_control"] = {"$eq": True}
+
+        if self._pinecone_features_synced:
+            if props.get("min_cc"):
+                pc_filter["engine_cc"] = {"$gte": props["min_cc"] * 0.9}
+            if props.get("max_cc"):
+                pc_filter.setdefault("engine_cc", {})["$lte"] = props["max_cc"] * 1.08
+            if props.get("max_seat"):
+                pc_filter["seat_height_mm"] = {"$lte": props["max_seat"]}
+            if props.get("max_weight"):
+                pc_filter["kerb_weight_kg"] = {"$lte": props["max_weight"]}
+            if props["wants_quickshifter"]:
+                pc_filter["has_quickshifter"] = {"$eq": True}
+            if props["wants_cruise"]:
+                pc_filter["has_cruise_control"] = {"$eq": True}
+            if props["wants_tcs"]:
+                pc_filter["has_traction_control"] = {"$eq": True}
 
         pc_ids = self._query_pinecone_ids(
             query,
             pc_filter,
-            min(30, top_k * 4),
+            min(24, top_k * 4),
             query_hint,
             semantic_q_vec=semantic_q_vec,
         )
@@ -1871,7 +2032,7 @@ class HybridMotoStore:
                 rrf_scores[cid] = rrf_scores.get(cid, 0.0) + 1.2 / (60.0 + rank + 1.0)
 
         fused_sorted = sorted(rrf_scores.items(), key=lambda x: x[1], reverse=True)
-        candidate_pool_size = min(24, max(top_k * 4, 15)) if rerank else top_k
+        candidate_pool_size = min(12, max(top_k * 2 + 2, 10)) if rerank else top_k
         candidates: List[Tuple[Source, float]] = []
         seen_motos = set()
         for cid, rrf_val in fused_sorted:
