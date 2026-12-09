@@ -529,8 +529,8 @@ async def favicon_ico():
     for png_candidate in (
         _dist_path / "favicon-32x32.png",
         _public_path / "favicon-32x32.png",
-        _dist_path / "assets" / "aistudio" / "motoRAG_logo_3ee258db.png",
-        _public_path / "assets" / "aistudio" / "motoRAG_logo_3ee258db.png",
+        _dist_path / "assets" / "aistudio" / "motorag_badge_transparent.png",
+        _public_path / "assets" / "aistudio" / "motorag_badge_transparent.png",
     ):
         if png_candidate.is_file():
             return FileResponse(
